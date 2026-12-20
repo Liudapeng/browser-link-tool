@@ -11,6 +11,12 @@ description: 通过浏览器 MCP 控制桥（Browser Link Tool 扩展 + mcp-serv
 
 > **🗣️ 每次调用前先报一句意图（强制）**：调任何 `mcp_browser_*` 前，用一句中文说明「这步干啥、为什么」，让用户看得懂执行链路。尤其 `evaluate`——把要跑的脚本目的讲清（如「读表头字段，确认列名再拼汇总 SQL」），别让用户只看到孤零零的 `OUT undefined` 猜不出在做什么。一句话即可，别长篇；关键节点也可用 `scrolling_screenshot` 让用户直观看到页面状态。
 
+## 临时标签页用完即关
+
+- 每次用 `new_tab` 或 `blt open` 打开临时页，立即记录返回的 `tabId`；多浏览器时同时记录所属 `browser`。最后一步取数或操作完成后，主动按记录调用 `close_tab`，多浏览器时显式传入 `browser`。
+- 任务结束、出错退出或中断恢复时，用 `list_tabs` 按记录逐项核对，补关用完的临时页，再确认这些 ID 已消失。脚本用 `finally` 执行清理。
+- 只回收本任务创建的临时页。用户要求保留、打开给用户查看或仍待用户操作的页面留给用户；待操作结束后，再清理仍属本任务的临时页。
+
 ## 工具清单
 
 | 工具 | 入参（除 tabId/url_match 外） | 用途 |
@@ -86,7 +92,6 @@ description: 通过浏览器 MCP 控制桥（Browser Link Tool 扩展 + mcp-serv
 
 ## 标签页 / iframe / 弹窗 / 拖拽 / 批量
 
-- **新开与回收**:要跑独立流程又不想动用户当前页时,`new_tab({url})`(默认后台打开、等加载完)→ 本会话自动绑到新 tab → 操作完 `close_tab()` 收尾,绑定回到原 tab。`close_tab` 不带参数只关**本会话 new_tab 开的** tab,不会误关用户页。
 - **导航**:`navigate({action:"back"|"forward"|"reload"})`;默认等到加载完成,`wait:false` 只发不等。
 - **iframe**:outline 会列出页面里的 iframe(`frame` 列)。DOM 类工具(outline/dom_tree/click/fill/select_option/get_element/get_text/evaluate/wait_for/wait_for_network/scroll_to/hover/press_key/upload_file/drag/screenshot)都可带 `frame`——取 iframe 的 CSS selector、`name`/`id`、其**当前页面** URL 子串,或数字 frameId。跨域 iframe 支持读取、点击、填写等注入类操作,但**不支持** `upload_file` 与按元素截图(后者改为截 `<iframe>` 元素本身);跨域 iframe 用 selector 定位失败时改用 URL 子串。
 - **上传文件**:`upload_file({selector:"input[type=file]", files:["/abs/a.pdf"]})`,`files` 必须是本机绝对路径;隐藏的 file input 也能设。别去点「上传」按钮——那会弹系统文件框,工具管不到。
