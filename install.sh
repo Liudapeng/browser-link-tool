@@ -46,7 +46,7 @@ echo "==> 使用 Node: $NODE_BIN ($("$NODE_BIN" -v))"
 VERSION="$("$NODE_BIN" -p 'require(process.argv[1]).version' "$BRIDGE_DIR/package.json" 2>/dev/null || echo '?')"
 # 末尾「下一步」指引用:注册成功的 agent、会话是否要重开只有本脚本知道,由它统一给出,调用方(其它仓库的 init 脚本)原样转发
 REGISTERED=""
-add_registered() { REGISTERED="${REGISTERED:+$REGISTERED、}$1"; }
+add_registered() { REGISTERED="${REGISTERED:+${REGISTERED}、}$1"; }
 
 # ── 1b. 版本一致性闸门 ─────────────────────────────────────
 # 三处版本(bridge/扩展/skill)必须同代才让装:否则装完也是"新桥配旧扩展",出问题还难查
@@ -69,7 +69,7 @@ if command -v claude >/dev/null 2>&1; then
   echo "==> 注册 MCP Server '$MCP_NAME' (scope=user)…"
   claude mcp remove "$MCP_NAME" -s user >/dev/null 2>&1 || true
   if claude mcp add "$MCP_NAME" -s user -- "$NODE_BIN" "$BRIDGE"; then
-    echo "   ✔ 已注册（command: $NODE_BIN $BRIDGE）"
+    echo "   ✔ 已注册（command: $NODE_BIN ${BRIDGE}）"
     add_registered "Claude Code"
   else
     echo "!! claude mcp add 失败，请手动在 MCP 配置中加入：" >&2
@@ -95,7 +95,7 @@ if command -v codex >/dev/null 2>&1; then
   echo "==> 检测到 codex，注册 MCP Server '$MCP_NAME' 到 Codex…"
   codex mcp remove "$MCP_NAME" >/dev/null 2>&1 || true
   if codex mcp add "$MCP_NAME" -- "$NODE_BIN" "$BRIDGE" >/dev/null 2>&1; then
-    echo "   ✔ 已注册到 Codex（command: $NODE_BIN $BRIDGE）"
+    echo "   ✔ 已注册到 Codex（command: $NODE_BIN ${BRIDGE}）"
     add_registered "Codex"
   else
     echo "!! codex mcp add 失败，可改用 npx 方式，或手动在 ~/.codex/config.toml 追加：" >&2
@@ -113,7 +113,7 @@ fi
 JOYCODE_HOME="${JOYCODE_HOME:-$HOME/.joycode}"
 JOYCODE_CFG="$JOYCODE_HOME/config.toml"
 if [ -f "$JOYCODE_CFG" ]; then
-  echo "==> 检测到 JoyCode，注册 MCP Server '$MCP_NAME' 到 $JOYCODE_CFG…"
+  echo "==> 检测到 JoyCode，注册 MCP Server '$MCP_NAME' 到 ${JOYCODE_CFG}…"
   if "$NODE_BIN" - "$JOYCODE_CFG" "$MCP_NAME" "$NODE_BIN" "$BRIDGE" <<'JS'
 const fs = require('fs');
 const [cfg, name, nodeBin, bridge] = process.argv.slice(2);
@@ -236,7 +236,7 @@ else
 fi
 cat <<EOF
 
-==> 安装完成 ✅（browser-link-tool v$VERSION）
+==> 安装完成 ✅（browser-link-tool v${VERSION}）
 
 下一步：
   ① 浏览器扩展（唯一必须人工的步骤）

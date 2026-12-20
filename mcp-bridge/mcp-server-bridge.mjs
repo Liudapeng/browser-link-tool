@@ -370,8 +370,15 @@ const TOOL_DEFINITIONS = [
   },
   {
     name: "mcp_browser_list_tabs",
-    description: "列出浏览器中所有打开的标签页（tabId/title/url/active/windowId）。用于多会话场景先获取 tabId 再定向操作。多个浏览器同时连接时，缺省列出全部浏览器的标签页，每项多带 browser/browserName 字段(后续调用把 browser 原样传回)；传 browser 只列该浏览器。",
-    inputSchema: { type: "object", properties: { ...BROWSER_PROP } }
+    description: "列出浏览器中所有打开的标签页（tabId/title/url/active/windowId）。用于多会话场景先获取 tabId 再定向操作。多个浏览器同时连接时，缺省列出全部浏览器的标签页，每项多带 browser/browserName 字段(后续调用把 browser 原样传回)；传 browser 只列该浏览器。可选 url_match 按 url/title 子串过滤，brief=true 只回 tabId/title/url 精简三字段（tab 多时省上下文）。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        url_match: { type: "string", description: "可选，只返回 url 或 title 含该子串的标签页" },
+        brief: { type: "boolean", description: "可选，精简模式：只返回 tabId/title/url，默认 false" },
+        ...BROWSER_PROP
+      }
+    }
   },
   {
     name: "mcp_browser_activate_tab",
@@ -394,6 +401,34 @@ const TOOL_DEFINITIONS = [
         ...TAB_TARGET_PROPS
       },
       required: ["selector"]
+    }
+  },
+  {
+    name: "mcp_browser_wait_for_network",
+    description: "等待目标页面发出并完成的某条网络请求（fetch/XHR），匹配请求 URL 子串（`url_pattern`，可选状态码）。用于 SPA 点击提交后等接口返回再断言/取证，替代 sleep 或轮询 get_network。匹配本次调用开始后完成、或开始前 1.5s 内发起的请求；依赖网络捕获钩子（navigate/new_tab 后已自动预装，未装则本次调用自动补装）。超时返回错误。不捕获 sendBeacon/WebSocket/EventSource。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        url_pattern: { type: "string", description: "要等待的请求 URL 子串（必填；不是 tab 定向的 url_match）" },
+        since_seq: { type: "number", description: "可选，精确模式：只认序号大于该值的请求。动作前先调 get_network（或任意一次 get_network 返回的 seq 字段）取当前序号传入，确保不会把上一次旧请求判成本次成功；不传则退化为近 1.5s 回看（仅适合排查）" },
+        status: { type: "number", description: "可选，要求响应状态码等于该值（如 200）；不传则任意状态（含失败 status=0）" },
+        timeout: { type: "number", description: "可选，超时毫秒数，默认 10000" },
+        interval: { type: "number", description: "可选，轮询间隔毫秒数，默认 200" },
+        ...TAB_TARGET_PROPS
+      },
+      required: ["url_pattern"]
+    }
+  },
+  {
+    name: "mcp_browser_get_text",
+    description: "提取页面（或 scope 指定容器内）的可见文本，空白规整后返回纯文本（默认最多 8000 字符，可调 max_length）。读表格/正文/核对页面内容时用，比 snapshot 全量 HTML 或手写 evaluate 省大量 token。outline 只给可交互元素，本工具给内容。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        scope: { type: "string", description: "可选，限定范围的 CSS 选择器（如 '#main'、'table'），缺省整页 body" },
+        max_length: { type: "number", description: "可选，最大返回字符数，默认 8000" },
+        ...TAB_TARGET_PROPS
+      }
     }
   },
   {
@@ -540,7 +575,7 @@ const TOOL_DEFINITIONS = [
   },
   {
     name: "mcp_browser_get_console",
-    description: "读取页面 console 日志与运行时报错(log/info/warn/error/debug + window.onerror + unhandledrejection)。⚠️ 首次调用只安装捕获钩子并返回 installed:true(此前的日志抓不到),需在触发操作后【再次调用】才拿到日志。clear=true 读完清空缓存。",
+    description: "读取页面 console 日志与运行时报错(log/info/warn/error/debug + window.onerror + unhandledrejection)。navigate/new_tab 加载完成后钩子已自动预装（含已绑定 tab 的手动刷新），直接调用即可读到之后的日志；未预装的页面首次调用只安装钩子并返回 installed:true(此前的日志抓不到),需触发操作后【再次调用】才拿到日志。clear=true 读完清空缓存。",
     inputSchema: {
       type: "object",
       properties: {
@@ -552,7 +587,7 @@ const TOOL_DEFINITIONS = [
   },
   {
     name: "mcp_browser_get_network",
-    description: "读取页面发出的 fetch/XHR 请求记录(method/url/status/耗时ms)。⚠️ 首次调用只安装捕获钩子并返回 installed:true(此前的请求抓不到),需在触发操作后【再次调用】才拿到记录。with_body=true 附带响应体(默认前 1000 字符,可用 max_body 调大)。with_headers=true 附带请求/响应头(reqHeaders/resHeaders),逆向对比缺失头时用。clear=true 读完清空。with_body/with_headers/max_body 支持在读取时按需开启,无需重装钩子。",
+    description: "读取页面发出的 fetch/XHR 请求记录(method/url/status/耗时ms)。navigate/new_tab 加载完成后钩子已自动预装（含已绑定 tab 的手动刷新），直接调用即可读到之后的请求；未预装的页面首次调用只安装捕获钩子并返回 installed:true(此前的请求抓不到),需在触发操作后【再次调用】才拿到记录。with_body=true 附带响应体(默认前 1000 字符,可用 max_body 调大)。with_headers=true 附带请求/响应头(reqHeaders/resHeaders),逆向对比缺失头时用。clear=true 读完清空。with_body/with_headers/max_body 支持在读取时按需开启,无需重装钩子。不捕获 sendBeacon/WebSocket/EventSource。",
     inputSchema: {
       type: "object",
       properties: {
@@ -647,7 +682,7 @@ const TOOL_DEFINITIONS = [
 
 // iframe 定向:元素/页面内容类工具统一追加 frame 参数(扩展侧 resolveFrameId 解析)
 const FRAME_PROP = { type: "string", description: "可选,在 iframe 内操作:iframe 元素的 CSS 选择器(如 \"#main-frame\")、frame URL 子串,或数字 frameId。缺省=顶层页面。outline 末尾会列出页面上的 iframe" };
-const FRAME_TOOLS = new Set(['snapshot', 'evaluate', 'click', 'fill', 'wait_for', 'outline', 'get_element', 'select_option', 'press_key', 'hover', 'scroll_to', 'inspect_element', 'dom_tree', 'detect_env', 'get_console', 'get_network', 'get_storage', 'set_storage', 'drag', 'upload_file', 'scrolling_screenshot', 'batch'].map(n => 'mcp_browser_' + n));
+const FRAME_TOOLS = new Set(['snapshot', 'evaluate', 'click', 'fill', 'wait_for', 'wait_for_network', 'get_text', 'outline', 'get_element', 'select_option', 'press_key', 'hover', 'scroll_to', 'inspect_element', 'dom_tree', 'detect_env', 'get_console', 'get_network', 'get_storage', 'set_storage', 'drag', 'upload_file', 'scrolling_screenshot', 'batch'].map(n => 'mcp_browser_' + n));
 for (const d of TOOL_DEFINITIONS) if (FRAME_TOOLS.has(d.name)) d.inputSchema.properties.frame = FRAME_PROP;
 
 // ─── 工具 → HTTP 路由 + 载荷映射 ───
@@ -685,9 +720,11 @@ const TOOL_ROUTES = {
   mcp_browser_drag: { path: '/drag', method: 'POST', bodyFn: (a) => JSON.stringify({ selector: a.selector, target_selector: a.target_selector, offset_x: a.offset_x, offset_y: a.offset_y, steps: a.steps, hold_ms: a.hold_ms, mode: a.mode, ...pickTabTargets(a) }) },
   mcp_browser_upload_file: { path: '/upload_file', method: 'POST', bodyFn: (a) => JSON.stringify({ files: resolveUploadFiles(a.files), selector: a.selector, ...pickTabTargets(a) }) },
   mcp_browser_dialog: { path: '/dialog', method: 'POST', bodyFn: (a) => JSON.stringify({ mode: a.mode, prompt_text: a.prompt_text, ...pickTabTargets(a) }) },
-  mcp_browser_list_tabs: { path: '/list_tabs', method: 'POST', bodyFn: (a) => JSON.stringify(pickTabTargets({ browser: a.browser })) },
+  mcp_browser_list_tabs: { path: '/list_tabs', method: 'POST', bodyFn: (a) => JSON.stringify({ url_match: a.url_match, brief: a.brief, ...pickTabTargets({ browser: a.browser }) }) },
   mcp_browser_activate_tab: { path: '/activate_tab', method: 'POST', bodyFn: (a) => JSON.stringify(pickTabTargets(a)) },
   mcp_browser_wait_for: { path: '/wait_for', method: 'POST', bodyFn: (a) => JSON.stringify({ selector: a.selector, text: a.text, visible: a.visible, timeout: a.timeout, ...pickTabTargets(a) }) },
+  mcp_browser_wait_for_network: { path: '/wait_for_network', method: 'POST', bodyFn: (a) => JSON.stringify({ url_pattern: a.url_pattern, since_seq: a.since_seq, status: a.status, timeout: a.timeout, interval: a.interval, ...pickTabTargets(a) }) },
+  mcp_browser_get_text: { path: '/get_text', method: 'POST', bodyFn: (a) => JSON.stringify({ scope: a.scope, max_length: a.max_length, ...pickTabTargets(a) }) },
   mcp_browser_get_storage: { path: '/get_storage', method: 'POST', bodyFn: (a) => JSON.stringify({ storageType: a.storageType, key: a.key, ...pickTabTargets(a) }) },
   mcp_browser_set_storage: { path: '/set_storage', method: 'POST', bodyFn: (a) => JSON.stringify({ storageType: a.storageType, key: a.key, value: a.value, ...pickTabTargets(a) }) },
   mcp_browser_get_cookies: { path: '/get_cookies', method: 'POST', bodyFn: (a) => JSON.stringify({ url: a.url, name: a.name, ...pickTabTargets(a) }) },
@@ -725,6 +762,8 @@ const HTTP_ACTION_MAP = {
   '/list_tabs': 'list_tabs',
   '/activate_tab': 'activate_tab',
   '/wait_for': 'wait_for',
+  '/wait_for_network': 'wait_for_network',
+  '/get_text': 'get_text',
   '/inspect_element': 'inspect_element',
   '/pick_element': 'pick_element',
   '/dom_tree': 'dom_tree',
@@ -822,6 +861,8 @@ function setupDaemon(wssHttpServer, httpServer, onShutdown) {
   // sessionId -> Map(tabId -> [browserId]):该会话最近一次合并 list_tabs 的结果。各浏览器 tabId 独立编号会撞号,
   // 带 tabId 不带 browser 时按它路由;撞号则报歧义让调用方补 browser,绝不猜
   const sessionTabIndex = new Map();
+  // 索引完整性:仅当该会话做过一次「未过滤」的多浏览器 list_tabs 才视为完整;过滤后的局部索引不能单独定 browser
+  const sessionTabIndexComplete = new Set();
   const liveBrowsers = () => [...browsers.values()].filter(b => b.ws.readyState === 1);
   const sanitizeId = (s) => String(s || '').replace(/[^\w-]/g, '').slice(0, 32);
 
@@ -847,7 +888,11 @@ function setupDaemon(wssHttpServer, httpServer, onShutdown) {
 
   function actionTimeout(action, payload) {
     if (action === 'scrolling_screenshot') return 120000;
-    if (action === 'wait_for' || action === 'js_grep') return 65000;
+    // wait_for 的超时须大于扩展侧轮询时长，否则 daemon 先报泛化超时、页面仍在等
+    if (action === 'wait_for') return Math.max((Number(payload.timeout) || 10000) + 5000, 65000);
+    if (action === 'js_grep') return 65000;
+    // 超时须大于扩展侧轮询时长，否则 daemon 先报泛化超时、页面仍在等
+    if (action === 'wait_for_network') return Math.max((Number(payload.timeout) || 10000) + 5000, 65000);
     if (action === 'arthas_exec') return Math.max((payload.timeout || 60000) + 5000, 65000);
     if (action === 'download') return Math.max((payload.timeoutMs || 60000) + 5000, 65000);
     if (action === 'navigate' || action === 'new_tab') return (Number(payload.timeout) || 30000) + 5000;
@@ -960,9 +1005,16 @@ function setupDaemon(wssHttpServer, httpServer, onShutdown) {
           try { for (const t of JSON.parse(r.result)) all.push({ ...t, browser: b.id, browserName: b.name }); } catch {}
         }));
         if (!all.length && errs.length) return reply(200, { error: errs.join('; ') });
-        const idx = new Map();
-        for (const t of all) idx.set(t.tabId, [...(idx.get(t.tabId) || []), t.browser]);
+        // 带过滤时只看到部分 tab，合并进已有索引而非整体替换（否则未命中的 tab 丢失 browser 归属，定向时退化为逐浏览器重试）；未过滤时整体替换以清掉已关 tab
+        const filtered = rest.url_match != null && String(rest.url_match) !== '';
+        const idx = filtered ? new Map(sessionTabIndex.get(sid) || []) : new Map();
+        if (filtered) { for (const [k, v] of idx) { const kept = v.filter(id => browsers.has(id)); if (kept.length) idx.set(k, kept); else idx.delete(k); } }
+        for (const t of all) {
+          const prev = (idx.get(t.tabId) || []).filter(id => id !== t.browser);
+          idx.set(t.tabId, [...prev, t.browser]);
+        }
         sessionTabIndex.set(sid, idx);
+        if (filtered) sessionTabIndexComplete.delete(sid); else sessionTabIndexComplete.add(sid);
         return reply(200, { result: JSON.stringify(all) });
       }
 
@@ -971,7 +1023,11 @@ function setupDaemon(wssHttpServer, httpServer, onShutdown) {
       if (!picked && multi && rest.tabId != null) {
         const owners = (sessionTabIndex.get(sid)?.get(Number(rest.tabId)) || []).filter(id => browsers.has(id));
         if (owners.length > 1) return reply(200, { error: `tabId ${rest.tabId} exists in multiple browsers (${owners.join(', ')}); pass browser to disambiguate` });
-        if (owners.length === 1) picked = browsers.get(owners[0]);
+        if (owners.length === 1) {
+          // 局部索引（最后一次 list_tabs 带 url_match 过滤）只能说明「该浏览器有」，不能排除其它浏览器也有同号 tab
+          if (!sessionTabIndexComplete.has(sid)) return reply(200, { error: `tabId ${rest.tabId} was seen in browser ${owners[0]}, but the tab index is partial (last list_tabs was filtered); pass browser to disambiguate` });
+          picked = browsers.get(owners[0]);
+        }
       }
       const candidates = picked ? [picked] : rankedBrowsers(sid);
       const retryable = !picked && multi && (rest.tabId != null || rest.url_match != null);
@@ -1035,7 +1091,7 @@ function setupDaemon(wssHttpServer, httpServer, onShutdown) {
       const now = Date.now();
       // 回收僵尸会话:超期条目直接从 Map 删除(否则退出的进程/外部客户端会永久累积 → 内存泄漏)
       for (const [sid, s] of sessions) {
-        if (now - s.lastSeen > SESSION_STALE_MS) { sessions.delete(sid); sessionBrowser.delete(sid); sessionTabIndex.delete(sid); }
+        if (now - s.lastSeen > SESSION_STALE_MS) { sessions.delete(sid); sessionBrowser.delete(sid); sessionTabIndex.delete(sid); sessionTabIndexComplete.delete(sid); }
       }
       const onlineSessions = [...sessions.values()]
         .filter(s => now - s.lastSeen <= SESSION_STALE_MS) // 心跳在→在线清单
@@ -1213,7 +1269,7 @@ async function runScrollingScreenshot(args) {
   const responseText = await proxyHttpRequest('/scrolling_screenshot', 'POST', JSON.stringify({
     full_page: args.full_page, selector: args.selector, format, quality: args.quality,
     ...pickTabTargets(args)
-  }));
+  }), clientTimeoutMs('scrolling_screenshot', args));
   const response = JSON.parse(responseText);
   if (response.error) {
     return { content: [{ type: "text", text: `Error: ${response.error}` }], isError: true };
@@ -1328,6 +1384,21 @@ async function preflight() {
 }
 
 // 执行单个工具(已过 preflight)。工具未知/参数错误返回 isError 结果,不抛
+// client 侧 HTTP 转发超时：必须 ≥ daemon 侧 actionTimeout，否则 daemon 还没回、client 已先断开（长 timeout 的 wait_for 等）
+function clientTimeoutMs(toolName, args = {}) {
+  const a = String(toolName).replace(/^mcp_browser_/, '');
+  let daemonMs = 15000;
+  if (a === 'scrolling_screenshot') daemonMs = 120000;
+  else if (a === 'wait_for') daemonMs = Math.max((Number(args.timeout) || 10000) + 5000, 65000);
+  else if (a === 'wait_for_network') daemonMs = Math.max((Number(args.timeout) || 10000) + 5000, 65000);
+  else if (a === 'js_grep') daemonMs = 65000;
+  else if (a === 'arthas_exec') daemonMs = Math.max((Number(args.timeout) || 60000) + 5000, 65000);
+  else if (a === 'download' || a === 'download_url') daemonMs = Math.max((Number(args.timeoutMs) || 60000) + 5000, 65000);
+  else if (a === 'navigate' || a === 'new_tab') daemonMs = (Number(args.timeout) || 30000) + 5000;
+  else if (a === 'upload_file') daemonMs = 45000;
+  else if (a === 'drag' || a === 'dialog') daemonMs = 30000;
+  return daemonMs + 5000; // 留出 daemon 回包余量
+}
 async function execTool(toolName, args) {
   if (toolName === 'mcp_browser_connection_info') return runConnectionInfo();
   if (toolName === 'mcp_browser_scrolling_screenshot') return runScrollingScreenshot(args);
@@ -1335,7 +1406,7 @@ async function execTool(toolName, args) {
   const route = TOOL_ROUTES[toolName];
   if (!route) return errResult(`Unknown tool ${toolName}`);
   const body = route.bodyFn ? route.bodyFn(args) : null;
-  const responseText = await proxyHttpRequest(route.path, route.method, body);
+  const responseText = await proxyHttpRequest(route.path, route.method, body, clientTimeoutMs(toolName, args));
   try {
     const parsed = JSON.parse(responseText);
     if (parsed.error) {
@@ -1344,7 +1415,8 @@ async function execTool(toolName, args) {
     }
     // 不能写 parsed.result || responseText:空串/0/false 是合法结果(如空输入框的 value),会漏出整个响应信封
     if (parsed.html) return { content: [{ type: "text", text: parsed.html }] };
-    if (parsed.result !== undefined && parsed.result !== null) {
+    // null 也是合法结果（如 get_element 属性不存在返回 null），渲染成字面量 "null" 而非漏出整个响应信封
+    if (parsed.result !== undefined) {
       const r = parsed.result;
       return { content: [{ type: "text", text: r === '' ? '""' : (typeof r === 'string' ? r : JSON.stringify(r)) }] };
     }
@@ -1612,7 +1684,7 @@ async function runClient() {
 
 // ─── CLI 主流程(`blt <tool> ...`:不走 MCP,脚本/任意 agent 的 shell 直接调,与 MCP 共用同一个 daemon) ───
 // 位置参数默认按 schema.required 顺序映射;下表覆盖 required 为空、但有一个"主参数"的工具
-const CLI_POSITIONAL = { navigate: ['url'], new_tab: ['url'], close_tab: ['tabId'], activate_tab: ['tabId'], outline: ['scope'], dom_tree: ['scope'], inspect_element: ['selector'], get_cookies: ['url'], get_storage: ['key'], scrolling_screenshot: ['output_path'], dialog: ['mode', 'prompt_text'] };
+const CLI_POSITIONAL = { navigate: ['url'], new_tab: ['url'], close_tab: ['tabId'], activate_tab: ['tabId'], outline: ['scope'], dom_tree: ['scope'], inspect_element: ['selector'], get_cookies: ['url'], get_storage: ['key'], scrolling_screenshot: ['output_path'], dialog: ['mode', 'prompt_text'], wait_for_network: ['url_pattern'], get_text: ['scope'] };
 const CLI_HELP = `blt — Browser Link Tool 命令行(与 MCP 工具同源,共用常驻 daemon)
 
 用法:

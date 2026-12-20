@@ -147,11 +147,19 @@ async function resolveTabInner(msg) {
     throw new Error(`Tab ${msg.tabId} not found`);
   }
   if (msg && msg.url_match != null) {
-    const targetUrl = msg.url_match;
-    const tabs = await chrome.tabs.query({});
-    const hit = tabs.find(t => t.url && t.url.includes(targetUrl));
-    if (hit) { await setBinding(sid, hit.id); return hit; }
-    throw new Error(`No tab matching url "${targetUrl}"`);
+    const targetUrl = String(msg.url_match);
+    const tabs = (await chrome.tabs.query({})).filter(t => t.url && t.url.includes(targetUrl));
+    if (!tabs.length) throw new Error(`No tab matching url "${targetUrl}"`); // 措辞不变：daemon 多浏览器场景靠它识别并逐个浏览器重试
+    // 多命中时优先本会话已绑定的 tab（用户/agent 正在操作的那个），避免静默操作错 tab
+    const boundId = await getBinding(sid);
+    const boundHit = boundId != null ? tabs.find(t => t.id === boundId) : null;
+    if (boundHit) return boundHit;
+    if (tabs.length > 1) {
+      const cands = tabs.slice(0, 10).map(t => `${t.id} | ${t.title || ''} | ${t.url || ''}`).join('\n');
+      throw new Error(`Ambiguous url_match "${targetUrl}": ${tabs.length} tabs match — pass tabId to disambiguate:\n${cands}`);
+    }
+    await setBinding(sid, tabs[0].id);
+    return tabs[0];
   }
   // 无显式目标:优先该会话已绑定的 tab(每会话独立)
   const boundId = await getBinding(sid);
@@ -375,6 +383,13 @@ async function applyDialogPolicy(tabId, mode, promptText) {
 function originOf(url) { try { return new URL(url).origin; } catch (_) { return ''; } }
 chrome.tabs.onUpdated.addListener(async (tabId, info, tab) => {
   if (info.status !== 'complete') return;
+  // 自动预装 console/network 钩子：覆盖用户手动刷新/点链接跳转等非工具触发的导航。
+  // 只对「已被某个 agent 会话绑定」或「agent 用 new_tab 开的」tab 装，用户自己的其它 tab 零侵入。
+  try {
+    const b = await getBindings();
+    const bound = Object.values(b).includes(tabId) || (tabId in (await readKey(AGENT_TABS_KEY)));
+    if (bound) ensureCaptureHooks(tabId);
+  } catch (e) {}
   const pol = (await readKey(DIALOG_POLICY_KEY, 'session'))[tabId];
   if (!pol) return;
   if (pol.origin && originOf(tab && tab.url) !== pol.origin) {
@@ -389,14 +404,11 @@ chrome.tabs.onUpdated.addListener(async (tabId, info, tab) => {
 // 注意：只对 undefined 加，null（querySelector 未命中等）是真实答案，保持原样。
 const EVAL_UNDEF_HINT = 'undefined（无返回值——若代码以 el.click()/赋值/void 语句结尾属正常；要取值请在末尾加表达式，如 `foo(); document.title`）';
 
-// 判定用户代码是否含顶层 return（决定 debugger 路径用哪种包裹）。
-// 含 return → 语句块函数模式；否则 → 表达式模式（箭头函数体隐式返回，支持 await 表达式）。
+// 判定用户代码该用哪种包裹，不再靠正则猜「是否含顶层 return」——正则分不清字符串/注释里的
+// "return " 字面量（`const s = "return 1"` 曾被误判成语句块）。改为：先用 new Function 只解析不执行，
+// 能当表达式解析 → 表达式模式（隐式返回完成值、支持 await 表达式）；解析失败（多语句/声明/顶层 return）→ 语句块模式。
+// 解析失败发生在任何代码执行之前，不会二次执行；运行期抛出的 SyntaxError 也不再触发重跑。
 // 见 doc/plan_perception_and_accuracy_revamp.md 第 0 项。
-function needsFnWrap(code) {
-  const c = String(code || '').trim();
-  if (!c) return false;
-  return /(^|[^.\w])return[\s(;]/.test(c);
-}
 
 /* ========== CDP 真实输入通道（press_key / hover 用） ==========
  * 为何需要：合成 DOM 事件（dispatchEvent）有两条无法绕过的硬伤——
@@ -581,12 +593,23 @@ async function pressKeyViaCDP(tabId, selector, key, injTarget) {
 //   2. 否则先试 `(async()=>( code ))()` 箭头函数体表达式模式（拿完成值 + 支持 await 表达式）；
 //   3. 表达式模式语法失败（多语句/声明）→ 退回 `(async()=>{ code })()` 语句块模式（末表达式无 return 则得 undefined，最坏退化）。
 const EVAL_CDP_TIMEOUT_MS = 13000;
+// 表达式模式：去掉尾部分号/空白，让 `document.title;` 这类带分号的单表达式也能走表达式模式（分号在括号内非法）。
+function evalExprSrc(code) { return '(async()=>(' + String(code).replace(/[\s;]+$/, '') + '))()'; }
+function evalStmtSrc(code) { return '(async function(){' + code + '})()'; }
+// 只解析不执行地判断代码能否当表达式解析：new Function 构造期即解析，SyntaxError 即「表达式模式不合法」。
+// 返回 'ok' | 'syntax' | 'unknown'（探测本身失败，如页面 CSP 禁 eval → 调用方退回旧的 SyntaxError 重试策略）。
+async function probeExprParse(evalOnce, exprSrc) {
+  try {
+    const probeSrc = '(()=>{try{new Function(' + JSON.stringify('return ' + exprSrc) + ');return "ok"}catch(e){return (e&&e.name==="SyntaxError")?"syntax":"unknown"}})()';
+    const r = await withTimeout(evalOnce(probeSrc), 3000, 'parse probe');
+    const v = r && r.result && r.result.value;
+    return (v === 'ok' || v === 'syntax') ? v : 'unknown';
+  } catch (_) { return 'unknown'; }
+}
 async function evaluateViaDebugger(tabId, code) {
   const target = { tabId };
-  const wrap = needsFnWrap(code);
-  const stmtExpr = '(async function(){' + code + '})()';   // 语句块模式（保留原始 code）
-  // 表达式模式：去掉尾部分号/空白，让 `document.title;` 这类带分号的单表达式也能走表达式模式（分号在括号内非法）。
-  const exprExpr = '(async()=>(' + String(code).replace(/[\s;]+$/, '') + '))()';
+  const stmtExpr = evalStmtSrc(code);   // 语句块模式（保留原始 code）
+  const exprExpr = evalExprSrc(code);   // 表达式模式
   // 走统一会话管理（cdpAcquire/cdpRelease），不再自行 attach/detach：
   // hover/press_key 的 CDP 会话有 1.5s 空闲延迟期，期间若此处独立 attach 会因
   // "Another debugger is already attached" 失败。复用引用计数可避免该撞车。
@@ -600,16 +623,27 @@ async function evaluateViaDebugger(tabId, code) {
   try {
     let res;
     try {
-      res = await evalOnce(wrap ? stmtExpr : exprExpr);
-      // 表达式模式遇语法错误（多语句/顶层声明）→ 退回语句块模式重试，绝不因判定失误直接报错。
-      if (!wrap && res && res.exceptionDetails
-          && /SyntaxError/.test((res.exceptionDetails.exception && res.exceptionDetails.exception.description) || res.exceptionDetails.text || '')) {
+      const probe = await probeExprParse(evalOnce, exprExpr);
+      if (probe === 'ok') {
+        res = await evalOnce(exprExpr);
+      } else if (probe === 'syntax') {
         res = await evalOnce(stmtExpr);
+      } else {
+        // 探测不可用（如页面禁 eval）→ 保持旧策略：先表达式，SyntaxError 再退语句块模式重试
+        res = await evalOnce(exprExpr);
+        if (res && res.exceptionDetails
+            && /SyntaxError/.test((res.exceptionDetails.exception && res.exceptionDetails.exception.description) || res.exceptionDetails.text || '')) {
+          res = await evalOnce(stmtExpr);
+        }
       }
     } catch (e) {
       // 超时不能抛给调用方:那会退到注入路径把代码再执行一遍(SQL/写操作重复执行)
       if (/timed out/.test(e && e.message)) return `Error: evaluate did not settle within ${EVAL_CDP_TIMEOUT_MS / 1000}s (awaited promise still pending, or page blocked by a native dialog); debugger released. The code may still be running in the page — do not blindly re-run side-effecting code`;
-      throw e;
+      // 代码已投递后 CDP 才报错(如回传循环引用对象时 returnByValue 序列化失败):标记已投递,
+      // 上层不得再降级到注入路径重跑同一段代码,否则副作用执行两遍
+      const err = new Error((e && e.message) || String(e));
+      err.bltDelivered = true;
+      throw err;
     }
     if (res && res.exceptionDetails) {
       const ex = res.exceptionDetails;
@@ -624,6 +658,206 @@ async function evaluateViaDebugger(tabId, code) {
   } finally {
     cdpRelease(tabId);
   }
+}
+
+// ─── 页面捕获钩子（console / network）：提成顶层函数，供 get_console/get_network 与自动预装共用 ───
+// 必须注入 MAIN world：页面的 console/fetch/XHR 都在 MAIN，ISOLATED world 的 window 是另一个对象、劫持不到。
+// installOnly=true 只装钩子不读缓存（navigate/new_tab/onUpdated 自动预装用，避免每次读都多一轮全量序列化）。
+function pageNetHook(installOnly, clear, max, withBody, withHeaders, maxBody) {
+  const KEY = '__blt_net_buf__';
+  const CFG_KEY = '__blt_net_cfg__';
+  const bodyLimit = (typeof maxBody === 'number' && maxBody > 0) ? maxBody : 1000;
+  if (!window[CFG_KEY]) window[CFG_KEY] = { maxCap: 16384 };
+  if (bodyLimit > window[CFG_KEY].maxCap) window[CFG_KEY].maxCap = Math.min(bodyLimit, 131072);
+
+  if (!window[KEY]) {
+    const buf = [];
+    window[KEY] = buf;
+    const cap = 300;
+    // _end = 记录（即响应到达）时刻，wait_for_network 靠它判断「本次等待开始后完成」的请求
+    // _seq 在「请求发起时」分配（单调递增），响应完成时由 rec 沿用：
+    // wait_for_network 用 since_seq 只认「取序号之后发起」的请求——旧请求即使跨过采样点才返回，序号也更小，不会被判成本次成功
+    const nextSeq = () => (window.__blt_net_seq__ = (window.__blt_net_seq__ || 0) + 1);
+    const rec = (e) => {
+      e._end = Date.now();
+      buf.push(e);
+      if (buf.length > cap) buf.shift();
+    };
+    const clipRaw = (s) => {
+      try { return String(s).slice(0, window[CFG_KEY].maxCap || 16384); } catch (_) { return ''; }
+    };
+    // 二进制 / 事件流不抓 body：事件流(SSE)永不结束，读 clone 会一直消费流
+    const isBinaryCt = (ct) => /^(image|audio|video|font|application\/(octet-stream|zip|pdf|wasm)|text\/event-stream)/i.test(String(ct || '').trim());
+    // 限量读取响应体：最多消费 limit 字节即取消读取，不把大响应/长流整个读进内存
+    const readLimited = (res, limit) => {
+      try {
+        const body = res.clone().body;
+        if (!body || typeof body.getReader !== 'function') {
+          return res.clone().text().then(t => String(t).slice(0, limit)).catch(() => '');
+        }
+        const reader = body.getReader();
+        const dec = new TextDecoder();
+        let out = '', total = 0;
+        const pump = () => reader.read().then(({ done, value }) => {
+          if (done) { out += dec.decode(); return out.slice(0, limit); }
+          total += value ? value.byteLength : 0;
+          out += dec.decode(value || new Uint8Array(), { stream: true });
+          if (total >= limit || out.length >= limit) { try { reader.cancel(); } catch (_) {} return out.slice(0, limit); }
+          return pump();
+        }).catch(() => out.slice(0, limit));
+        return pump();
+      } catch (_) { return Promise.resolve(''); }
+    };
+    // headers 规整成普通对象（Headers 实例 / 数组 / 对象 都支持）
+    const toObj = (h) => {
+      if (!h) return undefined;
+      try {
+        if (typeof h.forEach === 'function' && !Array.isArray(h)) { const o = {}; h.forEach((v, k) => { o[k] = v; }); return o; }
+        if (Array.isArray(h)) { const o = {}; for (const [k, v] of h) o[k] = v; return o; }
+        if (typeof h === 'object') return { ...h };
+      } catch (_) {}
+      return undefined;
+    };
+    const origFetch = window.fetch;
+    window.fetch = function (...a) {
+      const t0 = Date.now();
+      const seq = nextSeq();
+      const url = (a[0] && a[0].url) || a[0];
+      const method = (a[1] && a[1].method) || (a[0] && a[0].method) || 'GET';
+      let reqHeaders;
+      try { reqHeaders = toObj((a[1] && a[1].headers) || (a[0] && a[0].headers)); } catch (_) {}
+      return origFetch.apply(this, a).then((res) => {
+        const e = { type: 'fetch', method, url: String(url).slice(0, 300), status: res.status, ms: Date.now() - t0, t: t0, _seq: seq };
+        if (reqHeaders) e._reqHeaders = reqHeaders;
+        try { e._resHeaders = toObj(res.headers); } catch (_) {}
+        try {
+          const ct = res.headers && typeof res.headers.get === 'function' ? res.headers.get('content-type') : '';
+          if (!isBinaryCt(ct)) {
+            // 异步限量读取 clone（最多 maxCap 字节即取消），绝不阻塞页面自身 fetch 的 Promise resolve
+            readLimited(res, window[CFG_KEY].maxCap || 16384).then(txt => { e._body = clipRaw(txt); }).catch(() => {});
+          }
+        } catch (_) {}
+        rec(e);
+        return res;
+      }).catch(err => {
+        const e = { type: 'fetch', method, url: String(url).slice(0, 300), status: 0, error: String(err), ms: Date.now() - t0, t: t0, _seq: seq };
+        if (reqHeaders) e._reqHeaders = reqHeaders;
+        rec(e);
+        throw err;
+      });
+    };
+    const OrigXHR = window.XMLHttpRequest;
+    const origOpen = OrigXHR.prototype.open;
+    const origSend = OrigXHR.prototype.send;
+    const origSetHdr = OrigXHR.prototype.setRequestHeader;
+    OrigXHR.prototype.open = function (m, u) {
+      this.__blt = { method: m, url: String(u).slice(0, 300), t0: Date.now(), reqHeaders: {} };
+      return origOpen.apply(this, arguments);
+    };
+    OrigXHR.prototype.setRequestHeader = function (k, v) {
+      try { if (this.__blt) this.__blt.reqHeaders[k] = v; } catch (_) {}
+      return origSetHdr.apply(this, arguments);
+    };
+    OrigXHR.prototype.send = function () {
+      // 发送时捕获本次请求信息（复用同一 XHR 对象连续 send 时 this.__blt 会被下一次 open 覆盖）；
+      // 响应在 readystatechange(4) 先快照：页面若在自己的 loadend 里立刻复用该对象再 send，也不会串数据。
+      // loadend 监听必须 once + 移除 readystatechange，否则复用对象时一次响应记录多条。
+      const info = this.__blt;
+      if (info) {
+        info.seq = nextSeq(); // 请求发起（send）时分配序号
+        let snap = null;
+        const snapNow = () => {
+          if (snap || this.readyState !== 4) return;
+          snap = { status: this.status, body: undefined, resHeaders: {} };
+          try {
+            if (!this.responseType || this.responseType === 'text') snap.body = clipRaw(this.responseText);
+            else if (this.responseType === 'json' && this.response != null) snap.body = clipRaw(JSON.stringify(this.response));
+          } catch (_) {}
+          try {
+            const raw = this.getAllResponseHeaders() || '';
+            const o = {};
+            raw.trim().split(/[\r\n]+/).forEach(line => {
+              const i = line.indexOf(':');
+              if (i > 0) o[line.slice(0, i).trim()] = line.slice(i + 1).trim();
+            });
+            snap.resHeaders = o;
+          } catch (_) {}
+        };
+        const onLoadEnd = () => {
+          snapNow();
+          try { this.removeEventListener('readystatechange', snapNow); } catch (_) {}
+          const e = { type: 'xhr', method: info.method, url: info.url, status: snap ? snap.status : this.status, ms: Date.now() - info.t0, t: info.t0, _seq: info.seq };
+          if (snap && snap.body !== undefined) e._body = snap.body;
+          try { e._reqHeaders = info.reqHeaders; } catch (_) {}
+          if (snap) e._resHeaders = snap.resHeaders;
+          rec(e);
+        };
+        this.addEventListener('readystatechange', snapNow);
+        this.addEventListener('loadend', onLoadEnd, { once: true });
+      }
+      return origSend.apply(this, arguments);
+    };
+    return JSON.stringify({ installed: true, requests: [], seq: window.__blt_net_seq__ || 0 });
+  }
+  if (installOnly) return JSON.stringify({ installed: false, requests: [], seq: window.__blt_net_seq__ || 0 });
+  const buf = window[KEY];
+  const rawReqs = buf.slice(-max);
+  if (clear) buf.length = 0;
+  const reqs = rawReqs.map(r => {
+    const out = { type: r.type, method: r.method, url: r.url, status: r.status, ms: r.ms, t: r.t };
+    if (r.error) out.error = r.error;
+    if (withBody && r._body != null) out.body = String(r._body).slice(0, bodyLimit);
+    if (withHeaders) {
+      if (r._reqHeaders) out.reqHeaders = r._reqHeaders;
+      if (r._resHeaders) out.resHeaders = r._resHeaders;
+    }
+    return out;
+  });
+  return JSON.stringify({ installed: false, count: reqs.length, requests: reqs, seq: window.__blt_net_seq__ || 0 });
+}
+
+function pageConsoleHook(installOnly, clear, max) {
+  const KEY = '__blt_console_buf__';
+  if (!window[KEY]) {
+    const buf = [];
+    window[KEY] = buf;
+    const cap = 500;
+    const push = (level, args) => {
+      try {
+        const text = args.map(a => {
+          if (a instanceof Error) return a.stack || a.message;
+          if (typeof a === 'object') { try { return JSON.stringify(a); } catch (_) { return String(a); } }
+          return String(a);
+        }).join(' ');
+        buf.push({ level, text: text.slice(0, 2000), t: Date.now() });
+        if (buf.length > cap) buf.shift();
+      } catch (_) {}
+    };
+    ['log', 'info', 'warn', 'error', 'debug'].forEach(level => {
+      const orig = console[level];
+      console[level] = function (...a) { push(level, a); return orig.apply(this, a); };
+    });
+    window.addEventListener('error', e => push('error', [e.message + ' @ ' + (e.filename || '') + ':' + e.lineno]));
+    window.addEventListener('unhandledrejection', e => push('error', ['UnhandledRejection: ' + (e.reason && e.reason.stack || e.reason)]));
+    return JSON.stringify({ installed: true, logs: [] });
+  }
+  if (installOnly) return JSON.stringify({ installed: false, logs: [] });
+  const buf = window[KEY];
+  const logs = buf.slice(-max);
+  if (clear) buf.length = 0;
+  return JSON.stringify({ installed: false, count: logs.length, logs });
+}
+
+// 自动预装 console/network 钩子（幂等：已装则无操作）。仅对 agent 会话绑定过的 tab 调用，
+// 用户自己的其它 tab 零侵入。失败静默：首次调用 get_console/get_network 时仍会走原有兜底安装。
+async function ensureCaptureHooks(tabId, target) {
+  try {
+    const t = await chrome.tabs.get(tabId);
+    if (!t || isInternalPage(t.url)) return;
+    const tg = target || { tabId };
+    await chrome.scripting.executeScript({ target: tg, world: 'MAIN', func: pageNetHook, args: [true, false, 0, false, false, 0] });
+    await chrome.scripting.executeScript({ target: tg, world: 'MAIN', func: pageConsoleHook, args: [true, false, 0] });
+  } catch (e) {}
 }
 
 function send(id, payload) {
@@ -758,15 +992,17 @@ function connect() {
         }
 
         case 'list_tabs': {
-          const tabs = await chrome.tabs.query({});
+          let tabs = await chrome.tabs.query({});
+          // 可选过滤（默认行为不变）：url_match 子串匹配 url 或 title；brief=true 只回 tabId/title/url 精简三字段
+          if (msg.url_match != null && String(msg.url_match) !== '') {
+            const q = String(msg.url_match).toLowerCase();
+            tabs = tabs.filter(t => ((t.url || '') + '\n' + (t.title || '')).toLowerCase().includes(q));
+          }
           // 不回 favIconUrl:不少站点是内联 data: 图标(单个数 KB base64),几十个 tab 就把 agent 上下文撑爆,而 agent 用不上它
-          const list = tabs.map(t => ({
-            tabId: t.id,
-            title: t.title,
-            url: t.url,
-            active: t.active,
-            windowId: t.windowId
-          }));
+          const brief = msg.brief === true;
+          const list = tabs.map(t => brief
+            ? { tabId: t.id, title: t.title, url: t.url }
+            : { tabId: t.id, title: t.title, url: t.url, active: t.active, windowId: t.windowId });
           send(msg.id, { result: JSON.stringify(list) });
           return;
         }
@@ -815,25 +1051,35 @@ function connect() {
             else send(msg.id, { result: s });
             return;
           } catch (dbgErr) {
+            // 代码已投递到页面但结果未知（回传序列化失败等）→ 直接报错并提示核对副作用，禁止改走注入路径重跑
+            if (dbgErr && dbgErr.bltDelivered) {
+              send(msg.id, { error: `evaluate 已投递到页面但未拿到结果（${dbgErr.message}）；代码可能已经执行，请先核对副作用，勿直接重跑` });
+              return;
+            }
             // debugger 不可用（如已被 DevTools 占用、权限被拒）时，降级到扩展注入器 new Function。
             // 该路径受页面 CSP 约束，仅适用于未禁 eval 的普通页面。
             const results = await chrome.scripting.executeScript({
               target: await frameTarget(tab, msg),
               world: 'MAIN', // 必须注入 MAIN world：页面的 Ext/框架/自定义全局变量都挂在 MAIN 的 window 上，ISOLATED world 是隔离副本读不到，会返回 undefined。
-              func: async (codeStr, wrap, undefHint) => {
-                // wrap=true（含顶层 return）：async 函数包裹，与 debugger 路径一致。
-                // wrap=false：表达式模式——把整段作为 async 箭头函数体求值 `return (async()=>(表达式))()`，
-                //             既拿到表达式完成值、又支持 await 表达式；若 codeStr 是多语句/含声明会抛 SyntaxError，
-                //             catch 退回语句块函数模式（此时末表达式无 return 会得 undefined，属降级路径可接受的最坏退化）。
+              func: async (codeStr, undefHint) => {
+                // 与 debugger 路径一致：先用 new Function 只解析定模式（构造期即解析，不执行），再调用。
+                // 构造与调用分开：运行期抛出的 SyntaxError 不会误触发语句块重跑（避免副作用二次执行）。
+                // 表达式模式：`return (async()=>(表达式))()`，拿到完成值 + 支持 await 表达式；
+                // 解析失败（多语句/声明/顶层 return）→ 语句块模式（末表达式无 return 则得 undefined，属降级路径可接受的最坏退化）。
                 // undefined 结果回传提示串（与 debugger 路径一致），null 保持原样。
                 const ser = (v) => (v === undefined ? undefHint : (typeof v === 'object' && v !== null ? JSON.stringify(v) : String(v)));
                 try {
-                  if (wrap) return ser(await (new Function('return (async()=>{' + codeStr + '})()'))());
-                  try { return ser(await (new Function('return (async()=>(' + codeStr.replace(/[\s;]+$/, '') + '))()'))()); }
-                  catch (_) { return ser(await (new Function('return (async()=>{' + codeStr + '})()'))()); }
+                  let fn;
+                  try {
+                    fn = new Function('return ' + '(async()=>(' + codeStr.replace(/[\s;]+$/, '') + '))()');
+                  } catch (e) {
+                    if (!e || e.name !== 'SyntaxError') throw e;
+                    fn = new Function('return (async()=>{' + codeStr + '})()');
+                  }
+                  return ser(await fn());
                 } catch (e) { return 'Error: ' + e.message; }
               },
-              args: [msg.code, needsFnWrap(msg.code), EVAL_UNDEF_HINT]
+              args: [msg.code, EVAL_UNDEF_HINT]
             });
             const s = String(results[0] ? results[0].result : 'undefined');
             if (s.startsWith('Error: ')) send(msg.id, { error: s.slice(7) });
@@ -859,6 +1105,18 @@ function connect() {
                 const r = el.getBoundingClientRect();
                 const cx = r.left + r.width / 2;
                 const cy = r.top + r.height / 2;
+                // 遮挡提示（只提示不失败）：合成事件直接派发到元素对象，被 Modal/遮罩盖住也会「成功」但页面可能无反应。
+                // 与 outline 的 notOccluded 同口径：中心点 elementFromPoint 命中自身或自身后代才算未被遮挡；视口外跳过检查。
+                let occludedBy = null;
+                try {
+                  if (cx >= 0 && cy >= 0 && cx <= innerWidth && cy <= innerHeight) {
+                    const hit = document.elementFromPoint(cx, cy);
+                    if (hit && hit !== el && !el.contains(hit)) {
+                      const cls = typeof hit.className === 'string' && hit.className.trim() ? '.' + hit.className.trim().split(/\s+/).join('.') : '';
+                      occludedBy = hit.tagName.toLowerCase() + (hit.id ? '#' + hit.id : '') + cls;
+                    }
+                  }
+                } catch (_) {}
                 const base = { bubbles: true, cancelable: true, composed: true, view: window, clientX: cx, clientY: cy, button: 0, buttons: 1 };
                 const fire = (Ctor, type, init) => el.dispatchEvent(new Ctor(type, init));
                 try { fire(PointerEvent, 'pointerdown', { ...base, pointerId: 1, isPrimary: true }); } catch (_) {}
@@ -867,7 +1125,9 @@ function connect() {
                 try { fire(PointerEvent, 'pointerup', { ...base, buttons: 0, pointerId: 1, isPrimary: true }); } catch (_) {}
                 fire(MouseEvent, 'mouseup', { ...base, buttons: 0 });
                 fire(MouseEvent, 'click', { ...base, buttons: 0 });
-                return 'success';
+                return occludedBy
+                  ? `success (occluded by ${occludedBy} — the click may not reach the element; the element is covered at its center)`
+                  : 'success';
               } catch (e) { return 'Error: ' + e.message; }
             },
             args: [msg.selector]
@@ -930,6 +1190,8 @@ function connect() {
           const head = act === 'goto' ? `Navigated to ${msg.url}` : `Done: ${act}`;
           if (!w) { send(msg.id, { result: head + ' (not waiting for load)' }); return; }
           const st = await w;
+          // 加载完成即自动预装 console/network 钩子：后续 get_console/get_network 首调即可读到日志/请求，不必再「调两次」
+          if (st.state === 'complete') await ensureCaptureHooks(tab.id);
           let info = '';
           try { const t = await chrome.tabs.get(tab.id); info = ` | url: ${t.url} | title: ${t.title || ''}`; } catch (e) {}
           send(msg.id, { result: `${head}\nload: ${st.state} (${st.ms}ms)${info}` + (st.state === 'timeout' ? '\n(page still loading — content may be partial; use wait_for on a key element)' : '') });
@@ -949,7 +1211,10 @@ function connect() {
           await setBinding(sid, created.id);
           await mutateKey(AGENT_TABS_KEY, (m) => { m[created.id] = { sid: sid || null, prev }; return true; });
           let st = null;
-          if (msg.url && msg.wait !== false) st = await waitTabLoad(created.id, Number(msg.timeout) || 30000);
+          if (msg.url && msg.wait !== false) {
+            st = await waitTabLoad(created.id, Number(msg.timeout) || 30000);
+            if (st && st.state === 'complete') await ensureCaptureHooks(created.id);
+          }
           let t = created;
           try { t = await chrome.tabs.get(created.id); } catch (e) {}
           resolvedTabByMsgId.set(msg.id, { tabId: t.id, title: t.title || '' });
@@ -967,6 +1232,7 @@ function connect() {
           } else {
             if (before == null) throw new Error('No tab bound to this session; pass tabId or url_match to close a specific tab');
             if (!agentTabs[before]) throw new Error(`Bound tab ${before} was not opened via new_tab; refusing to close a user tab implicitly — pass tabId/url_match explicitly if you really mean it`);
+            if (agentTabs[before].sid !== (sid || null)) throw new Error(`Bound tab ${before} was opened by another agent session; refusing to close it implicitly — pass tabId/url_match explicitly if you really mean it`);
             tab = await chrome.tabs.get(before);
           }
           const rec = agentTabs[tab.id];
@@ -1014,6 +1280,86 @@ function connect() {
           return;
         }
 
+        case 'wait_for_network': {
+          const tab = await resolveTab(msg);
+          if (!msg.url_pattern) throw new Error('url_pattern is required (URL substring of the request to wait for; not the tab-targeting url_match)');
+          const timeout = Number(msg.timeout) || 10000;
+          const tgt = await frameTarget(tab, msg);
+          // 确保该 frame 已装网络钩子（幂等）；失败不阻断，轮询会按超时返回
+          await ensureCaptureHooks(tab.id, tgt);
+          const startT = Date.now();
+          const results = await chrome.scripting.executeScript({
+            target: tgt,
+            world: 'MAIN',
+            func: async (urlSub, status, timeoutMs, intervalMs, startT, sinceSeq) => {
+              const deadline = Date.now() + timeoutMs;
+              const since = (typeof sinceSeq === 'number' && isFinite(sinceSeq)) ? sinceSeq : null;
+              while (Date.now() < deadline) {
+                const buf = window.__blt_net_buf__ || [];
+                for (let i = buf.length - 1; i >= 0; i--) {
+                  const r = buf[i];
+                  if (since != null) {
+                    // 精确模式：只认动作前取得的序号之后发起的请求（_seq 单调递增），绝不把旧请求判成本次成功
+                    if (!(r._seq > since)) continue;
+                  } else {
+                    // 兜底回看（排查用）：匹配「本次调用开始后完成」或「调用开始前 1.5s 内发起」的请求
+                    const tEnd = r._end || r.t || 0, tReq = r.t || 0;
+                    if (tEnd < startT && tReq < startT - 1500) continue;
+                  }
+                  if (!String(r.url || '').includes(urlSub)) continue;
+                  if (status != null && Number(r.status) !== Number(status)) continue;
+                  const out = { type: r.type, method: r.method, url: r.url, status: r.status, ms: r.ms };
+                  if (r.error) out.error = r.error;
+                  return JSON.stringify({ matched: true, request: out });
+                }
+                await new Promise(res => setTimeout(res, intervalMs));
+              }
+              return JSON.stringify({ matched: false });
+            },
+            args: [String(msg.url_pattern), msg.status != null ? Number(msg.status) : null, timeout, Number(msg.interval) || 200, startT, typeof msg.since_seq === 'number' ? msg.since_seq : null]
+          });
+          const raw = results && results[0] ? results[0].result : null;
+          let parsed = null;
+          try { parsed = JSON.parse(raw); } catch (_) {}
+          if (parsed && parsed.matched) send(msg.id, { result: JSON.stringify(parsed.request) });
+          else if (parsed) send(msg.id, { error: `Timed out (${timeout}ms) waiting for network request matching url "${msg.url_pattern}"` + (msg.status != null ? ` with status ${msg.status}` : '') });
+          else send(msg.id, { error: 'wait_for_network failed: ' + String(raw) });
+          return;
+        }
+
+        case 'get_text': {
+          const tab = await resolveTab(msg);
+          const maxLen = (typeof msg.max_length === 'number' && msg.max_length > 0) ? msg.max_length : 8000;
+          const results = await chrome.scripting.executeScript({
+            target: await frameTarget(tab, msg),
+            // 用 {ok,text}/{ok:false,error} 结构化回传：页面文本本身可能以 "Error: " 开头（错误页/日志查看器），
+            // 不能靠字符串前缀区分「工具出错」与「页面内容」，否则会被 sendResult 误判成工具错误
+            func: (scope, maxLength) => {
+              try {
+                const root = scope ? document.querySelector(scope) : document.body;
+                if (!root) return { ok: false, error: `Element ${scope} not found` };
+                // 显式选了隐藏容器（无布局盒）：innerText 会退化为 textContent 把隐藏文案吐出来，直接明确告知
+                if (scope && typeof root.getClientRects === 'function' && root.getClientRects().length === 0) {
+                  return { ok: true, text: '(no visible text — element is hidden; use evaluate or snapshot for hidden content)' };
+                }
+                // innerText 是「可见文本」：空串是合法结果（页面全隐藏），不得回退到 textContent
+                const rawText = typeof root.innerText === 'string' ? root.innerText : (root.textContent || '');
+                const txt = String(rawText)
+                  .replace(/[ \t]+\n/g, '\n')
+                  .replace(/\n{3,}/g, '\n\n')
+                  .trim();
+                if (!txt) return { ok: true, text: '(no text)' };
+                return { ok: true, text: txt.length > maxLength ? txt.slice(0, maxLength) + `\n…[truncated, total ${txt.length} chars]` : txt };
+              } catch (e) { return { ok: false, error: e.message }; }
+            },
+            args: [msg.scope || null, maxLen]
+          });
+          const gt = results && results[0] ? results[0].result : null;
+          if (gt && gt.ok) send(msg.id, { result: gt.text });
+          else send(msg.id, { error: gt && gt.error ? gt.error : 'get_text failed' });
+          return;
+        }
+
         case 'outline': {
           const tab = await resolveTab(msg);
           const results = await chrome.scripting.executeScript({
@@ -1040,19 +1386,15 @@ function connect() {
                 return !!hit && (hit === el || el.contains(hit));
               };
               // 为元素算一个尽量稳定、可直接喂给 click/fill 的 CSS 选择器：
-              // id > [name] > [aria-label] > 唯一 class 组合 > :nth-of-type 兜底。
+              // id > [name] > [aria-label] > :nth-of-type 兜底。每个候选都校验「document 内唯一」，
+              // 不唯一（重复 id/同名 name、深 DOM 截断路径撞车）则顺延到更精确的候选，最终用无深度上限的完整路径兜底。
               const cssEscape = (s) => (window.CSS && CSS.escape) ? CSS.escape(s) : String(s).replace(/[^a-zA-Z0-9_-]/g, '\\$&');
-              const selectorFor = (el) => {
-                if (el.id) return '#' + cssEscape(el.id);
-                const name = el.getAttribute('name');
-                if (name) return el.tagName.toLowerCase() + '[name="' + name + '"]';
-                const aria = el.getAttribute('aria-label');
-                if (aria) return el.tagName.toLowerCase() + '[aria-label="' + aria + '"]';
-                // nth-of-type 路径（相对最近有 id 的祖先，控制长度）
+              const isUniqueSel = (s) => { try { return document.querySelectorAll(s).length === 1; } catch (_) { return false; } };
+              const nthPath = (el, maxDepth) => {
                 const parts = [];
                 let cur = el;
-                while (cur && cur.nodeType === 1 && parts.length < 4) {
-                  if (cur.id) { parts.unshift('#' + cssEscape(cur.id)); break; }
+                while (cur && cur.nodeType === 1 && (maxDepth === 0 || parts.length < maxDepth)) {
+                  if (cur.id && isUniqueSel('#' + cssEscape(cur.id))) { parts.unshift('#' + cssEscape(cur.id)); break; }
                   const tag = cur.tagName.toLowerCase();
                   const parent = cur.parentElement;
                   if (!parent) { parts.unshift(tag); break; }
@@ -1061,6 +1403,18 @@ function connect() {
                   cur = parent;
                 }
                 return parts.join(' > ');
+              };
+              const selectorFor = (el) => {
+                const cands = [];
+                if (el.id) cands.push('#' + cssEscape(el.id));
+                const name = el.getAttribute('name');
+                if (name) cands.push(el.tagName.toLowerCase() + '[name="' + name + '"]');
+                const aria = el.getAttribute('aria-label');
+                if (aria) cands.push(el.tagName.toLowerCase() + '[aria-label="' + aria + '"]');
+                cands.push(nthPath(el, 4));  // 短的 nth-of-type 路径（相对最近有 id 的祖先，控制长度）
+                cands.push(nthPath(el, 0));  // 完整路径（不设深度上限，兜底保证唯一）
+                for (const c of cands) { if (c && isUniqueSel(c)) return c; }
+                return cands[cands.length - 1] || '';
               };
               const label = (el) => {
                 const tag = el.tagName.toLowerCase();
@@ -1139,7 +1493,9 @@ function connect() {
                   if (attr === 'value') return String(el.value != null ? el.value : '');
                   if (attr === 'text') return (el.textContent || '').trim();
                   if (attr === 'html') return el.innerHTML;
-                  return String(el.getAttribute(attr));
+                  // 属性不存在返回 JSON null（不再返回字符串 "null"，避免被误当成真实属性值）
+                  const v = el.getAttribute(attr);
+                  return v === null ? null : String(v);
                 }
                 const r = el.getBoundingClientRect();
                 const cs = getComputedStyle(el);
@@ -1505,115 +1861,13 @@ function connect() {
         case 'get_network': {
           const tab = await resolveTab(msg);
           // 注入式捕获：劫持 fetch + XHR，记录 method/url/status/耗时，并底层缓存非二进制 body 与 headers。
-          // 首次调用装 hook 返回 installed:true，之后读缓存并按当次调用的 withBody/withHeaders/maxBody 动态裁剪返回。
-          // 必须注入 MAIN world：页面的 fetch/XHR 都在 MAIN，ISOLATED world 的 window 是另一个对象、劫持不到。
+          // 钩子已由 navigate/new_tab/onUpdated 自动预装时直接读缓存；未装则本次调用兜底安装并返回 installed:true。
+          // 实现见顶层 pageNetHook（与自动预装共用同一份代码，避免两处漂移）。
           const results = await chrome.scripting.executeScript({
             target: await frameTarget(tab, msg),
             world: 'MAIN',
-            func: (clear, max, withBody, withHeaders, maxBody) => {
-              const KEY = '__blt_net_buf__';
-              const CFG_KEY = '__blt_net_cfg__';
-              const bodyLimit = (typeof maxBody === 'number' && maxBody > 0) ? maxBody : 1000;
-              if (!window[CFG_KEY]) window[CFG_KEY] = { maxCap: 16384 };
-              if (bodyLimit > window[CFG_KEY].maxCap) window[CFG_KEY].maxCap = Math.min(bodyLimit, 131072);
-
-              if (!window[KEY]) {
-                const buf = [];
-                window[KEY] = buf;
-                const cap = 300;
-                const rec = (e) => { buf.push(e); if (buf.length > cap) buf.shift(); };
-                const clipRaw = (s) => {
-                  try { return String(s).slice(0, window[CFG_KEY].maxCap || 16384); } catch (_) { return ''; }
-                };
-                const isBinaryCt = (ct) => /^(image|audio|video|font|application\/(octet-stream|zip|pdf|wasm))/i.test(String(ct || '').trim());
-                // headers 规整成普通对象（Headers 实例 / 数组 / 对象 都支持）
-                const toObj = (h) => {
-                  if (!h) return undefined;
-                  try {
-                    if (typeof h.forEach === 'function' && !Array.isArray(h)) { const o = {}; h.forEach((v, k) => { o[k] = v; }); return o; }
-                    if (Array.isArray(h)) { const o = {}; for (const [k, v] of h) o[k] = v; return o; }
-                    if (typeof h === 'object') return { ...h };
-                  } catch (_) {}
-                  return undefined;
-                };
-                const origFetch = window.fetch;
-                window.fetch = function (...a) {
-                  const t0 = Date.now();
-                  const url = (a[0] && a[0].url) || a[0];
-                  const method = (a[1] && a[1].method) || (a[0] && a[0].method) || 'GET';
-                  let reqHeaders;
-                  try { reqHeaders = toObj((a[1] && a[1].headers) || (a[0] && a[0].headers)); } catch (_) {}
-                  return origFetch.apply(this, a).then((res) => {
-                    const e = { type: 'fetch', method, url: String(url).slice(0, 300), status: res.status, ms: Date.now() - t0, t: t0 };
-                    if (reqHeaders) e._reqHeaders = reqHeaders;
-                    try { e._resHeaders = toObj(res.headers); } catch (_) {}
-                    try {
-                      const ct = res.headers && typeof res.headers.get === 'function' ? res.headers.get('content-type') : '';
-                      if (!isBinaryCt(ct)) {
-                        // 异步读取 clone，绝不阻塞页面自身 fetch 的 Promise resolve
-                        res.clone().text().then(txt => { e._body = clipRaw(txt); }).catch(() => {});
-                      }
-                    } catch (_) {}
-                    rec(e);
-                    return res;
-                  }).catch(err => {
-                    const e = { type: 'fetch', method, url: String(url).slice(0, 300), status: 0, error: String(err), ms: Date.now() - t0, t: t0 };
-                    if (reqHeaders) e._reqHeaders = reqHeaders;
-                    rec(e);
-                    throw err;
-                  });
-                };
-                const OrigXHR = window.XMLHttpRequest;
-                const origOpen = OrigXHR.prototype.open;
-                const origSend = OrigXHR.prototype.send;
-                const origSetHdr = OrigXHR.prototype.setRequestHeader;
-                OrigXHR.prototype.open = function (m, u) {
-                  this.__blt = { method: m, url: String(u).slice(0, 300), t0: Date.now(), reqHeaders: {} };
-                  return origOpen.apply(this, arguments);
-                };
-                OrigXHR.prototype.setRequestHeader = function (k, v) {
-                  try { if (this.__blt) this.__blt.reqHeaders[k] = v; } catch (_) {}
-                  return origSetHdr.apply(this, arguments);
-                };
-                OrigXHR.prototype.send = function () {
-                  if (this.__blt) this.addEventListener('loadend', () => {
-                    const e = { type: 'xhr', method: this.__blt.method, url: this.__blt.url, status: this.status, ms: Date.now() - this.__blt.t0, t: this.__blt.t0 };
-                    try {
-                      if (!this.responseType || this.responseType === 'text') e._body = clipRaw(this.responseText);
-                      else if (this.responseType === 'json' && this.response != null) e._body = clipRaw(JSON.stringify(this.response));
-                    } catch (_) {}
-                    try { e._reqHeaders = this.__blt.reqHeaders; } catch (_) {}
-                    try {
-                      const raw = this.getAllResponseHeaders() || '';
-                      const o = {};
-                      raw.trim().split(/[\r\n]+/).forEach(line => {
-                        const i = line.indexOf(':');
-                        if (i > 0) o[line.slice(0, i).trim()] = line.slice(i + 1).trim();
-                      });
-                      e._resHeaders = o;
-                    } catch (_) {}
-                    rec(e);
-                  });
-                  return origSend.apply(this, arguments);
-                };
-                return JSON.stringify({ installed: true, requests: [] });
-              }
-              const buf = window[KEY];
-              const rawReqs = buf.slice(-max);
-              if (clear) buf.length = 0;
-              const reqs = rawReqs.map(r => {
-                const out = { type: r.type, method: r.method, url: r.url, status: r.status, ms: r.ms, t: r.t };
-                if (r.error) out.error = r.error;
-                if (withBody && r._body != null) out.body = String(r._body).slice(0, bodyLimit);
-                if (withHeaders) {
-                  if (r._reqHeaders) out.reqHeaders = r._reqHeaders;
-                  if (r._resHeaders) out.resHeaders = r._resHeaders;
-                }
-                return out;
-              });
-              return JSON.stringify({ installed: false, count: reqs.length, requests: reqs });
-            },
-            args: [msg.clear === true, msg.max_items || 50, msg.with_body === true, msg.with_headers === true, (typeof msg.max_body === 'number' ? msg.max_body : 0)]
+            func: pageNetHook,
+            args: [false, msg.clear === true, msg.max_items || 50, msg.with_body === true, msg.with_headers === true, (typeof msg.max_body === 'number' ? msg.max_body : 0)]
           });
           send(msg.id, { result: results[0].result });
           return;
@@ -1823,43 +2077,13 @@ function connect() {
 
         case 'get_console': {
           const tab = await resolveTab(msg);
-          // 注入式捕获：首次调用装 hook（劫持 console + onerror，写入页面全局环形数组），
-          // 之后每次调用读出缓存。SW 休眠也不丢日志（数据存在页面里）。clear=true 读完清空。
-          // 必须注入 MAIN world：页面的 console/onerror 都在 MAIN，ISOLATED world 劫持不到页面日志。
+          // 注入式捕获：钩子已由 navigate/new_tab/onUpdated 自动预装时直接读缓存；未装则本次调用兜底安装并返回 installed:true。
+          // 数据存在页面全局环形数组里，SW 休眠也不丢。clear=true 读完清空。实现见顶层 pageConsoleHook。
           const results = await chrome.scripting.executeScript({
             target: await frameTarget(tab, msg),
             world: 'MAIN',
-            func: (clear, max) => {
-              const KEY = '__blt_console_buf__';
-              if (!window[KEY]) {
-                const buf = [];
-                window[KEY] = buf;
-                const cap = 500;
-                const push = (level, args) => {
-                  try {
-                    const text = args.map(a => {
-                      if (a instanceof Error) return a.stack || a.message;
-                      if (typeof a === 'object') { try { return JSON.stringify(a); } catch (_) { return String(a); } }
-                      return String(a);
-                    }).join(' ');
-                    buf.push({ level, text: text.slice(0, 2000), t: Date.now() });
-                    if (buf.length > cap) buf.shift();
-                  } catch (_) {}
-                };
-                ['log', 'info', 'warn', 'error', 'debug'].forEach(level => {
-                  const orig = console[level];
-                  console[level] = function (...a) { push(level, a); return orig.apply(this, a); };
-                });
-                window.addEventListener('error', e => push('error', [e.message + ' @ ' + (e.filename || '') + ':' + e.lineno]));
-                window.addEventListener('unhandledrejection', e => push('error', ['UnhandledRejection: ' + (e.reason && e.reason.stack || e.reason)]));
-                return JSON.stringify({ installed: true, logs: [] });
-              }
-              const buf = window[KEY];
-              const logs = buf.slice(-max);
-              if (clear) buf.length = 0;
-              return JSON.stringify({ installed: false, count: logs.length, logs });
-            },
-            args: [msg.clear === true, msg.max_items || 100]
+            func: pageConsoleHook,
+            args: [false, msg.clear === true, msg.max_items || 100]
           });
           send(msg.id, { result: results[0].result });
           return;
@@ -2044,10 +2268,15 @@ function connect() {
                 if (first === 'tt' && /(^|\s)(--play|-p)(\s|$)/.test(c)) return '重放历史调用(tt --play)——会真实再触发一次业务逻辑,可能造成重复下单/扣款等副作用';
                 return null;
               }
+              // 整个调用的截止时间（含确认弹层等待）：与 daemon 侧超时口径一致，到期后弹层自动关闭、命令不再发送
+              const timeout = (opts && opts.timeout) || 60000;
+              const startAt = Date.now();
+              const deadline = startAt + timeout;
               // 硬拦截:高危命令弹自建确认弹层(window.confirm 在注入脚本里会被浏览器静默忽略,故自建 DOM 弹层)
               const reason = highRiskReason(command);
               if (reason) {
                 const confirmed = await new Promise((resolve) => {
+                  let timer = null;
                   try {
                     const OV = 'blt-arthas-confirm-overlay';
                     const old = document.getElementById(OV);
@@ -2069,13 +2298,18 @@ function connect() {
                       '</div>';
                     overlay.appendChild(box);
                     document.documentElement.appendChild(overlay);
-                    const done = (v) => { try { overlay.remove(); } catch (e) {} resolve(v); };
+                    const done = (v) => { if (timer) clearTimeout(timer); try { overlay.remove(); } catch (e) {} resolve(v); };
                     box.querySelector('#blt-ok').addEventListener('click', () => done(true));
                     box.querySelector('#blt-cancel').addEventListener('click', () => done(false));
                     overlay.addEventListener('click', (e) => { if (e.target === overlay) done(false); });
+                    // 与工具调用共用截止时间：超时自动关弹层并让本次调用结束，避免用户稍后点旧弹窗时命令仍被发出
+                    timer = setTimeout(() => done('timeout'), Math.max(0, deadline - Date.now()));
                   } catch (e) { resolve(false); }
                 });
-                if (!confirmed) return { cancelled: true, reason, sent: null, note: '用户在页面确认弹层取消了高危命令' };
+                if (confirmed === 'timeout') return { error: `确认超时（${timeout}ms）：页面确认弹层已自动关闭，命令未发送`, timedOut: true, sent: null };
+                if (confirmed !== true) return { cancelled: true, reason, sent: null, note: '用户在页面确认弹层取消了高危命令' };
+                // 确认通过后、发送前再核对一次截止时间（如恰好在到期瞬间点击）
+                if (Date.now() >= deadline) return { error: `已超过 timeout（${timeout}ms），命令未发送`, timedOut: true, sent: null };
               }
 
               // 取最后一帧:按"帧头行去重",只保留最后一次刷新的整屏(供全屏刷新型命令使用)
@@ -2114,13 +2348,10 @@ function connect() {
                 return { error: 'ws 发送失败: ' + (sendRes && sendRes.reason || 'unknown'), diag: sendRes };
               }
 
-              const timeout = (opts && opts.timeout) || 60000;
               const idleMs = (opts && opts.idle_ms) || 800;
               // 全屏刷新自动检测:命令发出后持续输出、始终等不到静默提示符达此时长 → 判定刷新型 → 自动中断取最后一帧
               const autoSnapMs = (opts && opts.auto_snapshot_ms) || 4000;
               const pollMs = 150;
-              const startAt = Date.now();
-              const deadline = startAt + timeout;
 
               let lastLen = -1;
               let lastChange = Date.now();

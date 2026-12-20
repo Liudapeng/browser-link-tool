@@ -55,6 +55,11 @@ browser-link-tool/
 
 本工具三部分要各就各位:**① MCP Server**(AI Agent 侧)、**② Chrome 扩展**(浏览器侧,实际执行操作)、**③ Skill**(可选,让 Agent 知道怎么用)。① 已发布到 npm,推荐用 `npx` 零克隆安装。
 
+> **⚠️ 分发渠道先对齐版本**:npm 上的 `latest` 与 GitHub 镜像的扩展可能落后于当前源码(如源码 v1.8.0 而 npm/镜像仍是 v1.7.1)。让同事安装前二选一:
+> - **发源码(最稳)**:把同一份 `extension/`、`mcp-bridge/`、`skill/`、`install.sh` **以及 `scripts/bump-version.sh`、`scripts/sync-skills-local.sh`** 一起打包发出(保留脚本的可执行权限,如 `chmod +x install.sh scripts/*.sh`),走方式 B / C,三端天然同代;缺了 `scripts/` 这两个脚本,安装仍会显示「安装完成」,但版本校验会被跳过、Skill 也不会被安装。
+> - **走 npx**:先把 npm 包发布与扩展镜像同步到当前版本,再让同事按方式 A 安装。
+> 装完核对三端版本一致(按渠道选命令,测到的才是各自装的版本):收到源码包 / 仓库内运行 `node mcp-bridge/mcp-server-bridge.mjs status`;走 npm 安装的运行 `npx -y browser-link-tool status`。不一致时工具能跑但会带 `⚠️ 版本不一致` 告警。
+
 #### 方式 A · npx(推荐,已发布到 npm)
 
 无需克隆仓库、无需绝对路径。需 **Node ≥ 18**(MCP SDK 要求)。照你实际装的 Agent 择一,不必三个都做:
@@ -113,19 +118,85 @@ Chrome 扩展无法经 npm 分发,须从仓库获取 `extension/` 目录手动�
 
 > **Node 版本**:Node ≥ 18 由 MCP SDK 要求,是硬门槛。
 
-### AI Agent 自动安装参考
+### AI Agent 自助安装(给 AI 的执行手册)
 
-> 本节写给 AI:把这段连同仓库路径交给 AI Agent,它即可自行判断环境完成 MCP / Skill 注册(**唯有加载扩展必须人工**)。客户装的 Agent 形态不定,按探测结果择一即可。
+> 本节写给 AI Agent:按步骤执行即可完成安装与自检。**只有「加载 Chrome 扩展」必须由用户手动完成**,其余全部可自动。每步都有判定条件,不满足就走对应分支,不要跳过。
 
-**步骤**:① `command -v claude`/`codex` 探测可用 Agent;② `node -p 'process.versions.node'` 确认 ≥18,否则用 npx 绝对路径(见[排错](#排错));③ 按下表注册 MCP;④ 装 Skill(可选,目录拿不准就跳过);⑤ 提示用户手动加载 **`extension/` 子目录**。
+#### Step 0 · 环境探测(一次执行,按结果选分支)
 
-| Agent | 注册命令 | 落盘位置 | 关键 | Skill 目录 |
-|---|---|---|---|---|
-| Claude Code | `claude mcp add browser-link-tool -s user -- npx -y browser-link-tool` | `~/.claude.json` | **必须 `-s user`**,缺省仅当前项目 | `~/.claude/skills/` 或 `.claude/skills/` |
-| Codex | `codex mcp add browser-link-tool -- npx -y browser-link-tool` | `~/.codex/config.toml` | 默认全局 | `~/.codex/skills/`(视版本) |
-| 粘 JSON 客户端 | 写 `mcpServers` JSON(见方式 A) | 各家不同 | — | 多数无 |
+```bash
+node -p 'process.versions.node'                 # ① Node 版本
+command -v claude codex 2>/dev/null             # ② 装了哪些 Agent CLI
+[ -d ./extension ] && echo repo-mode || echo npx-mode   # ③ 是否在仓库内(能拿到 extension/ 与 install.sh)
+```
 
-> ⚠️ 三个最常见坑:**扩展选 `extension/` 子目录而非根目录**;**Claude 漏 `-s user` 换目录就失效**;**运行中注册 MCP 需重启会话才生效**。
+- ① **< 18 → 不可直接装**:告知用户需先升级 Node 到 ≥ 18;若用户坚持,后续注册命令把 `npx` 换成 node ≥18 的绝对路径(`which -a npx` / nvm 目录 `~/.nvm/versions/node/v*/bin/npx` 逐个试 `-v`)。
+- ② 决定注册哪家;**都识别不到**就跳到「粘 JSON 客户端」分支,让用户指明客户端配置文件位置,不要乱写。
+- ③ 仓库内优先走**本地模式**(`./install.sh`,自动装依赖 + 注册 + 铺 skill);不在仓库内走 **npx 模式**。走 npx 前先确认 npm `latest` 版本与要配套的扩展版本同代(见本节上方「分发渠道先对齐版本」),否则装完会出现新桥配旧扩展。
+
+#### Step 1 · 注册 MCP Server(幂等,先删后加)
+
+**本地模式(仓库内)**:
+```bash
+./install.sh
+```
+脚本会自行解析 Node ≥18、`npm install`、按探测到的 Agent 注册、同步 skill,并在结尾打印「下一步」指引——**把结尾指引原样转述给用户**。
+
+**npx 模式**:
+```bash
+# Claude Code(必须 -s user,否则只在当前项目生效,换目录就"工具消失")
+claude mcp remove browser-link-tool -s user >/dev/null 2>&1; claude mcp add browser-link-tool -s user -- npx -y browser-link-tool
+
+# Codex(默认全局)
+codex mcp remove browser-link-tool >/dev/null 2>&1; codex mcp add browser-link-tool -- npx -y browser-link-tool
+```
+
+**粘 JSON 客户端**(Cursor / Cline / Windsurf 等,位置以各家文档为准):向用户确认配置文件路径后写入:
+```json
+{ "mcpServers": { "browser-link-tool": { "command": "npx", "args": ["-y", "browser-link-tool"] } } }
+```
+> Node < 18 时把 `command` 换成 node ≥18 的 npx 绝对路径(如 `/opt/homebrew/bin/npx`),别写裸 `npx`——MCP 客户端用它自己 PATH 里的 node,版本不对会一直卡在「正在启动…」。
+
+**判定**:`claude mcp list` / `codex mcp list` 输出中能看到 `browser-link-tool` 即成功。
+
+#### Step 2 · 安装 Skill(可选,仓库内才有源文件)
+
+把仓库 `skill/browser-link-tool/` 整个目录拷到已存在的客户端 skills 目录(目录不存在就别新建,跳过即可):
+
+| 客户端 | 目标目录 |
+|---|---|
+| Claude Code | `~/.claude/skills/browser-link-tool/` |
+| Codex | `~/.agents/skills/browser-link-tool/`(优先);无 `~/.agents/skills` 时才用 `~/.codex/skills/`——两处只放一份,否则技能列表重复 |
+| Gemini / JoyCode | `~/.gemini/skills/`、`~/.joycode/skills/`(存在才拷) |
+
+仓库内也可直接 `bash scripts/sync-skills-local.sh` 自动铺。
+
+#### Step 3 · 加载 Chrome 扩展(必须人工,转述给用户)
+
+扩展无法经 npm 分发,只能用户手动加载。**向用户输出以下指引并等待其确认完成**:
+
+1. 打开 `chrome://extensions`(或 `edge://extensions`),开启右上角「开发者模式」;
+2. 点「加载已解压的扩展程序」,选中 **`extension/` 子目录**(不是项目根目录——选错会因找不到 `manifest.json` 失败,这是最常见踩坑);
+3. 点工具栏 Browser Link Tool 图标,面板显示「扩展连接:已连接」。
+
+> 仓库内扩展就在当前目录的 `extension/`;npx 模式需用户先从仓库(https://github.com/Liudapeng/browser-link-tool)拿到 `extension/` 目录。
+
+#### Step 4 · 自检(不必等 MCP 会话重启)
+
+用 CLI 直接探活(与 MCP 共用同一 daemon,不依赖会话):
+```bash
+npx -y browser-link-tool status    # 走 npm 安装用这条;源码包/仓库内用: node mcp-bridge/mcp-server-bridge.mjs status
+```
+- 看 `extensions[].state` 为 `ok`(或 `version-mismatch` → 提示用户去 `chrome://extensions` 点重载扩展)、`skills[].state` 为 `ok`;
+- 再看 `verdict` 为「全部同代」即全链路就绪。
+- 最后提醒用户:**MCP 在会话启动时加载,运行中注册的需重启当前会话**,`mcp_browser_*` 工具才会出现;重启后调一次 `mcp_browser_list_tabs` 能列出标签页即完成。
+
+#### 禁止事项与高频坑
+
+- **别自己重启/杀 daemon**:daemon 不存在或崩溃时 client 下次调用会自动拉起;只有 `unreachable` 且日志显示卡死才 `pkill -f browser-link-tool-daemon`,严禁 `pkill -f mcp-server-bridge`(会杀掉其他会话的 client)。
+- **别在会话运行中反复改 MCP 配置**:改完需重开会话才生效。
+- **扩展目录选 `extension/` 子目录**;Claude 注册**必须带 `-s user`**;`codex` 与 `~/.agents/skills` 并存时只放一份 skill。
+- 升级后扩展不会跟着 npx 自动升,`status` 报 `version-mismatch` 时让用户重载扩展即可。
 
 ### 2. 自检全链路就绪
 
@@ -161,7 +232,7 @@ Chrome 扩展无法经 npm 分发,须从仓库获取 `extension/` 目录手动�
 
 页面白屏、某逻辑不生效,多半是控制台报了 `Uncaught TypeError`、React Hydration mismatch、缺 `key`。不用你截图贴报错,Agent 自己调一次就拿到错误栈和行号,默默修好。
 
-> ⚠️ 首次调用只装捕获钩子、返回 `installed:true`(**此前的日志抓不到**),需在触发操作后**再调一次**才拿到日志。要复现启动期报错请先调一次装钩子,再 `navigate` / 刷新。
+> `navigate` / `new_tab` 加载完成后(以及已绑定 tab 的手动刷新后)钩子会**自动预装**,直接触发操作再 `get_console` 读即可。仅当页面未被自动预装时,首次调用才只装捕获钩子、返回 `installed:true`(**此前的日志抓不到**),需在触发操作后**再调一次**;要复现启动期报错请先调一次装钩子,再 `navigate` / 刷新。
 
 **2. 联调接口与 Mock 验证 → `get_network`**
 
@@ -305,11 +376,13 @@ blt help fill                      # 查看某工具参数
 | `mcp_browser_upload_file` | 给 `<input type=file>` 设置本地文件,不弹系统选择框 |
 | `mcp_browser_dialog` | alert / confirm / prompt 处理策略(自动确定 / 自动取消 / 记录)与应答 |
 | `mcp_browser_batch` | 一次调用顺序执行多步工具,省往返 |
-| `mcp_browser_list_tabs` | 列出所有标签页(拿 tabId) |
+| `mcp_browser_list_tabs` | 列出所有标签页(拿 tabId),支持 `url_match` 过滤与 `brief` 精简 |
 | `mcp_browser_activate_tab` | 激活指定标签页 |
 | `mcp_browser_wait_for` | 等待元素出现(可选可见性 / 文本) |
-| `mcp_browser_get_console` | 读取页面 console 日志与运行时报错(首调装钩子) |
-| `mcp_browser_get_network` | 读取页面 fetch/XHR 请求记录,支持按需附带响应体(`with_body`/`max_body`)与请求/响应头(`with_headers`) |
+| `mcp_browser_wait_for_network` | 等待某条 fetch/XHR 请求完成(URL 子串 + 可选状态码),SPA 提交后等接口返回再断言 |
+| `mcp_browser_get_text` | 提取页面/容器可见文本(可 `scope`、可 `max_length` 截断),读表格/正文省 token |
+| `mcp_browser_get_console` | 读取页面 console 日志与运行时报错(导航后钩子自动预装,未预装页面首调装钩子) |
+| `mcp_browser_get_network` | 读取页面 fetch/XHR 请求记录,支持按需附带响应体(`with_body`/`max_body`)与请求/响应头(`with_headers`);不捕获 sendBeacon/WebSocket |
 | `mcp_browser_js_grep` | 在页面已加载的 JS 源码中搜索字符串/正则(返回行号+上下文),支持将匹配 bundle 下载落盘 |
 | `mcp_browser_get_storage` / `set_storage` | 读写 localStorage / sessionStorage |
 | `mcp_browser_get_cookies` / `set_cookies` | 读写 Cookie |

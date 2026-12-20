@@ -1,9 +1,9 @@
 ---
 name: browser-link-tool
-description: 通过浏览器 MCP 控制桥（Browser Link Tool 扩展 + mcp-server-bridge）远程操控真实浏览器网页：列出可交互元素精简清单、DOM 结构树、元素取证(候选selector)、点选取证、探测页面框架/技术栈、读取页面 HTML、读元素状态/属性、点击/填充/下拉选择/真实键盘输入/悬停/滚动、导航、执行 JS、截图、等待元素、读写 localStorage/sessionStorage/Cookie、捕获 console 日志与 fetch/XHR 网络请求、让浏览器带登录态下载 URL 到磁盘并返回真实绝对路径、在 Arthas Web 控制台投递命令并采集执行结果，并支持多会话按 tabId 定向不同标签页互不干扰。还支持新开/关闭标签页、导航后退/前进/刷新并等加载完成、在 iframe 内操作、上传本地文件、拖拽（排序/滑块）、处理 alert/confirm/prompt 弹窗、整页/元素截图、一次调用批量执行多步，以及不经 MCP 的 `blt` 命令行直连。还可用于**前端开发自测闭环**：改完代码后在用户当前已打开的 localhost 标签页里触发交互、读控制台报错、抓接口请求、截图确认渲染，自测通过再交卷（登录态与弹窗层级完整保留，HMR 原地取证）。TRIGGER — 当用户要求「操作浏览器网页」「点击/填写/下拉选择页面某元素」「按回车/Tab/Esc/逐字符输入」「悬停展开菜单」「列出页面可点元素」「看页面 DOM 结构/骨架」「取证元素/拿某元素的 selector」「点选页面元素」「探测页面用什么框架/技术栈」「插件/油猴脚本开发解析网站」「截图当前页面」「读取页面 HTML/DOM」「等页面加载后再操作」「读写网页 Cookie/localStorage」「看页面报错/console 日志」「抓页面接口请求/响应」「下载页面/接口数据到本地/把大数据落盘交脚本处理」「在指定标签页执行」「多个会话分别控制不同 tab」「新开一个标签页/用完关掉」「后退/刷新页面」「iframe 里的输入框/按钮」「上传文件/附件」「拖拽排序/拖滑块」「页面弹了确认框/alert 卡住」「截整页长图/截某个元素」「批量执行一串操作」「在终端/脚本里直接操作浏览器(blt 命令)」「在 Arthas 控制台执行命令」「远程跑 arthas thread/watch/trace/jad」，或**在本地开发前端页面时要求「改完测一下交互/看看有没有报错/截图确认效果/自测后再交付」**，或提到 mcp_browser_* 工具时使用。
+description: 通过浏览器 MCP 控制桥（Browser Link Tool 扩展 + mcp-server-bridge）操控真实浏览器网页：列出可交互元素精简清单、DOM 树、元素取证/候选 selector、点选取证、探测页面框架、读 HTML、读元素状态/属性、点击/填充/下拉/真实键盘/悬停/滚动、导航、执行 JS、截图、等待元素与网络请求、读写 storage/Cookie、捕获 console 日志与 fetch/XHR 请求、带登录态下载 URL 到磁盘并返回路径、在 Arthas Web 控制台投递命令并采集结果；支持多会话按 tabId 定向、新开/关闭标签页、iframe 内操作、上传文件、拖拽、弹窗处理、整页/元素截图、批量执行，以及不经 MCP 的 `blt` 命令行直连。也可用于前端开发自测闭环：改完代码后在当前 localhost 标签页触发交互、读控制台报错、抓接口请求、截图确认渲染后再交付。TRIGGER — 当用户要求「操作浏览器网页」「点击/填写/选择/键盘输入/悬停/滚动某元素」「列出页面可点元素」「看 DOM 结构/取证 selector」「截图」「读页面 HTML」「等页面加载或等接口返回」「读写网页 Cookie/localStorage」「看 console 报错」「抓接口请求/响应」「下载页面或接口数据到本地」「多会话控制不同 tab」「新开/关闭标签页」「后退/刷新」「iframe 内操作」「上传文件」「拖拽排序」「处理 alert/confirm」「批量执行」「在终端/脚本里操作浏览器(blt 命令)」「在 Arthas 控制台执行命令」「远程跑 arthas thread/watch/trace/jad」，或在本地开发前端页面时要求「改完测一下交互/看看有没有报错/截图确认效果/自测后再交付」，或提到 mcp_browser_* 工具时使用。
 ---
 
-<!-- blt-version: 1.7.1 -->
+<!-- blt-version: 1.8.0 -->
 
 # Browser Link Tool — 浏览器 MCP 操控
 
@@ -15,7 +15,7 @@ description: 通过浏览器 MCP 控制桥（Browser Link Tool 扩展 + mcp-serv
 
 | 工具 | 入参（除 tabId/url_match 外） | 用途 |
 |---|---|---|
-| `mcp_browser_list_tabs` | 可选 `browser` | 列出所有 tab，拿 `tabId`（多浏览器时每项带 `browser`） |
+| `mcp_browser_list_tabs` | 可选 `browser`,`url_match?`,`brief?` | 列出所有 tab，拿 `tabId`（多浏览器时每项带 `browser`）；`url_match` 按 url/title 子串过滤，`brief` 只回 tabId/title/url |
 | `mcp_browser_activate_tab` | — | 激活/聚焦指定 tab |
 | `mcp_browser_outline` | `scope?`,`include_hidden?`,`max_items?` | ⭐ 可交互元素精简清单(带 selector/文本/状态)，定位元素首选 |
 | `mcp_browser_dom_tree` | `scope?`,`max_depth?`,`max_nodes?`,`include_text?` | DOM 结构骨架树(层级+tag#id.class+data)，看页面结构 |
@@ -23,7 +23,8 @@ description: 通过浏览器 MCP 控制桥（Browser Link Tool 扩展 + mcp-serv
 | `mcp_browser_pick_element` | `cancel?` | 点选取证(需用户在浏览器亲手点)，回吐被点元素的 selector |
 | `mcp_browser_detect_env` | — | 探测框架(React/Vue/ExtJS…)+全局变量+技术栈 |
 | `mcp_browser_snapshot` | — | 返回完整 HTML（渲染后），outline/dom_tree 不够时才用 |
-| `mcp_browser_get_element` | `selector`,`attr?` | 读元素状态(visible/disabled/rect)或属性(value/text/html) |
+| `mcp_browser_get_text` | `scope?`,`max_length?` | 提取页面/容器可见文本(默认最多 8000 字符)，读表格/正文省 token |
+| `mcp_browser_get_element` | `selector`,`attr?` | 读元素状态(visible/disabled/rect)或属性(value/text/html)；属性不存在返回 `null` |
 | `mcp_browser_evaluate` | `code` | 执行 JS，返回结果字符串 |
 | `mcp_browser_click` | `selector` | 点击元素 |
 | `mcp_browser_fill` | `selector`,`value` | 填充输入框/contenteditable |
@@ -35,13 +36,14 @@ description: 通过浏览器 MCP 控制桥（Browser Link Tool 扩展 + mcp-serv
 | `mcp_browser_new_tab` | `url?`,`active?`,`wait?`,`timeout?` | 新开 tab(默认后台)并把本会话绑定过去,回 `tabId` |
 | `mcp_browser_close_tab` | — | 关闭本会话用 `new_tab` 开的 tab,绑定自动回到开它之前的 tab;关别的 tab 须显式 `tabId`/`url_match` |
 | `mcp_browser_wait_for` | `selector`,`text?`,`visible?`,`timeout?` | 等待元素出现 |
+| `mcp_browser_wait_for_network` | `url_pattern`,`since_seq?`,`status?`,`timeout?`,`interval?` | 等待某条 fetch/XHR 请求完成(URL 子串+可选状态码)；验收本次操作请传动作前 `get_network` 拿到的 `seq` 作 `since_seq` |
 | `mcp_browser_scrolling_screenshot` | `output_path?`,`full_page?`,`selector?`,`format?`,`quality?` | 截图 → 文件路径:缺省可视区;`full_page` 整页长图;`selector` 只截该元素。会先激活 tab |
 | `mcp_browser_drag` | `selector`,`target_selector`或`offset_x/offset_y`,`steps?`,`hold_ms?`,`mode?` | 拖拽:draggable 元素走 HTML5 DnD,其余走鼠标拖(前台 tab 用真实鼠标) |
 | `mcp_browser_upload_file` | `files`,`selector?` | 给 `<input type=file>` 设置本地文件(绝对路径),不弹系统选择框 |
 | `mcp_browser_dialog` | `mode?`,`prompt_text?` | 弹窗策略:`auto_accept`/`auto_dismiss`/`off`/`log`;`accept`/`dismiss` 应答当前弹窗(有限制,见下) |
 | `mcp_browser_batch` | `steps`,`stop_on_error?` | 一次调用顺序执行多步 `{tool,args}`,省往返;支持 `{tool:"sleep",args:{ms}}` |
-| `mcp_browser_get_console` | `clear?`,`max_items?` | 读 console 日志/报错(⚠️首调仅装钩子) |
-| `mcp_browser_get_network` | `clear?`,`with_body?`,`with_headers?`,`max_body?`,`max_items?` | 读 fetch/XHR 请求记录(⚠️首调仅装钩子;读取时可按需开启 body/headers) |
+| `mcp_browser_get_console` | `clear?`,`max_items?` | 读 console 日志/报错(navigate/new_tab 后钩子已自动预装；未预装页面首调仅装钩子) |
+| `mcp_browser_get_network` | `clear?`,`with_body?`,`with_headers?`,`max_body?`,`max_items?` | 读 fetch/XHR 请求记录(同上自动预装；读取时可按需开启 body/headers；不捕获 sendBeacon/WebSocket) |
 | `mcp_browser_js_grep` | `pattern?`,`regex?`,`context?`,`max_hits?`,`sources?`,`download?`,`filename?` | 在页面已加载的 JS 源码里搜字符串/正则(定位参数生成逻辑),或将匹配 bundle 落盘返回磁盘路径 |
 | `mcp_browser_get_storage` | `storageType?`,`key?` | 读 local/session storage |
 | `mcp_browser_set_storage` | `storageType?`,`key`,`value` | 写 storage |
@@ -56,7 +58,7 @@ description: 通过浏览器 MCP 控制桥（Browser Link Tool 扩展 + mcp-serv
 每个 agent 会话在 bridge 侧是独立会话,**自动绑定**它操作的标签页,多会话互不串扰:
 
 - **自动绑定**:你(本会话)首次操作某 tab 后,bridge 记住它——之后不带 `tabId` 的调用都只作用于这个 tab,即使用户切到别的标签页、或别的 agent 会话在操作别的 tab,都不影响你。
-- **显式切换**:任何调用带 `tabId`(先 `list_tabs` 拿)或 `url_match`(URL 子串)即操作该 tab,并把本会话重新绑定到它。
+- **显式切换**:任何调用带 `tabId`(先 `list_tabs` 拿)或 `url_match`(URL 子串)即操作该 tab,并把本会话重新绑定到它。**`url_match` 命中多个 tab 时会报歧义并列出候选**（优先用本会话已绑定的那个），此时改用 `tabId`。
 - **优先级**:显式 `tabId` / `url_match` > 本会话已绑定的 tab > 当前活动 tab(首次操作时用活动 tab 并绑定)。
 - **要严格作用于某 tab 时**:优先显式带 `tabId`,最稳妥;不带时依赖自动绑定,首次操作前请确认当前活动 tab 是你想要的。
 - **多浏览器(Chrome/Edge/多 profile 同时连)**:`list_tabs` 每项多出 `browser`(id)/`browserName`;所有工具可带 `browser`(id 或名称片段如 `"edge"`)指定浏览器。**各浏览器 tabId 独立编号会撞号**:带 `tabId` 时一并带上同条目的 `browser`;撞号未指明会报 `exists in multiple browsers`,补 `browser` 重试即可。不带 `browser` 时按 本会话上次用的浏览器 > 唯一已连 > 最近获得焦点的 选择。
@@ -74,9 +76,9 @@ description: 通过浏览器 MCP 控制桥（Browser Link Tool 扩展 + mcp-serv
 
 - **别凭空猜 selector**：先 `outline`（首选，省 context）或 `snapshot` 拿到真实 DOM 再操作。`outline` 返回的 `selector` 可直接喂给 `click`/`fill`。
 - **outline 输出格式**：纯文本每行一元素 `[i] kind "text" [flags] @selector`，行尾 `@` 后即 selector（截取喂 `click`/`fill`）；默认已过滤被 Modal/遮罩遮挡的元素，需看被遮挡元素传 `include_hidden=true`。
-- **outline 的 selector 稳定性**：优先 `#id` > `[name]` > `[aria-label]` > `nth-of-type` 路径。带 id/name 的最稳；纯 `nth-of-type` 路径在动态列表里可能失效，操作前用 `wait_for`/`get_element` 复核。
+- **outline 的 selector 稳定性**：优先 `#id` > `[name]` > `[aria-label]` > `nth-of-type` 路径，且生成后会校验页面内唯一（重复 id/同名 name 会顺延到更精确路径）。纯 `nth-of-type` 路径在动态列表里仍可能失效，操作前用 `wait_for`/`get_element` 复核。
 - **范围收窄**：页面元素多时给 `outline` 传 `scope`（如某弹窗/表单容器的选择器），只列该容器内的可交互元素，更省更准。
-- **点击前探测**：`click` 已内置——disabled/aria-disabled 元素直接返回 `Error: element is disabled`，视口外元素自动 `scrollIntoView` 滚入再点。拿不准是否就绪时仍可先 `get_element`（看 visible/disabled）复核。
+- **点击前探测**：`click` 已内置——disabled/aria-disabled 元素直接返回 `Error: element is disabled`，视口外元素自动 `scrollIntoView` 滚入再点；中心点被弹层/遮罩盖住时返回 `success (occluded by …)` 提示点击可能未到达元素。拿不准是否就绪时仍可先 `get_element`（看 visible/disabled）复核。
 - **交互原子选型**：原生 `<select>` 用 `select_option`（别用 click 硬点选项）；回车提交/Tab 切换/Esc 关窗/逐字符输入用 `press_key`；懒加载列表先 `scroll_to`。
 - **`press_key` 走真实键盘输入（CDP）**：区别于合成事件，它能**真正录入字符**（逐字符按键可触发搜索联想/输入校验）并**触发浏览器默认行为**（`Tab` 真实移焦、`Enter` 提交）。传单个字符即输入该字符（如 `key:"a"`）；`selector` 缺省作用于当前焦点元素。与 DevTools(F12) 可共存。不可用时自动降级为合成事件，最坏表现与降级前一致。
 - **`hover` 不触发 CSS `:hover` 伪类** ⚠️：它只派发 `mouseover/mouseenter/mousemove`，能触发 **JS 监听**的菜单，但对纯 CSS 实现的菜单（`.menu:hover > .panel { display:block }`）**完全无效**。这是浏览器层面的限制，非工具缺陷——窗口无焦点时渲染引擎不更新 `:hover` 态，且该态会被真实鼠标物理位置覆盖、跨调用不保持，故无法用 CDP 绕过。
@@ -86,7 +88,7 @@ description: 通过浏览器 MCP 控制桥（Browser Link Tool 扩展 + mcp-serv
 
 - **新开与回收**:要跑独立流程又不想动用户当前页时,`new_tab({url})`(默认后台打开、等加载完)→ 本会话自动绑到新 tab → 操作完 `close_tab()` 收尾,绑定回到原 tab。`close_tab` 不带参数只关**本会话 new_tab 开的** tab,不会误关用户页。
 - **导航**:`navigate({action:"back"|"forward"|"reload"})`;默认等到加载完成,`wait:false` 只发不等。
-- **iframe**:outline 会列出页面里的 iframe(`frame` 列)。DOM 类工具(outline/dom_tree/click/fill/select_option/get_element/evaluate/wait_for/scroll_to/hover/press_key/upload_file/drag/screenshot)都可带 `frame`——取 iframe 的 CSS selector、`name`/`id`、其**当前页面** URL 子串,或数字 frameId。跨域 iframe 支持读取、点击、填写等注入类操作,但**不支持** `upload_file` 与按元素截图(后者改为截 `<iframe>` 元素本身);跨域 iframe 用 selector 定位失败时改用 URL 子串。
+- **iframe**:outline 会列出页面里的 iframe(`frame` 列)。DOM 类工具(outline/dom_tree/click/fill/select_option/get_element/get_text/evaluate/wait_for/wait_for_network/scroll_to/hover/press_key/upload_file/drag/screenshot)都可带 `frame`——取 iframe 的 CSS selector、`name`/`id`、其**当前页面** URL 子串,或数字 frameId。跨域 iframe 支持读取、点击、填写等注入类操作,但**不支持** `upload_file` 与按元素截图(后者改为截 `<iframe>` 元素本身);跨域 iframe 用 selector 定位失败时改用 URL 子串。
 - **上传文件**:`upload_file({selector:"input[type=file]", files:["/abs/a.pdf"]})`,`files` 必须是本机绝对路径;隐藏的 file input 也能设。别去点「上传」按钮——那会弹系统文件框,工具管不到。
 - **🚨 弹窗(alert/confirm/prompt)——先设策略再触发**:原生弹窗会**阻塞整个页面**,弹出后再想应答多半来不及。正确做法:在点「删除/提交」这类可能弹确认框的按钮**之前**,先 `dialog({mode:"auto_accept"})`(或 `auto_dismiss`;prompt 用 `prompt_text` 指定输入值),再点按钮,事后 `dialog({mode:"log"})` 看弹过什么,**用完 `dialog({mode:"off"})` 关掉**。策略只在该 tab 停留在设置时的站点(origin)期间生效,跳到别的站点自动作废。
   - `accept`/`dismiss` 只能应答「工具已接管页面后才弹出」的弹窗;若页面已被弹窗卡死(各工具超时),工具会报 `page is blocked`——**请用户手动关掉弹窗**,再设 auto_* 重做。
@@ -130,14 +132,15 @@ blt help click                   # 某工具的参数说明
 
 ## 调试捕获（get_console / get_network）
 
-排查页面报错、确认接口是否发出/返回什么时用这两个工具。**注入式捕获，务必理解时序**：
+排查页面报错、确认接口是否发出/返回什么时用这两个工具。**注入式捕获，注意时序**：
 
-- **首次调用只安装钩子**，返回 `installed:true`、日志/请求为空——**此前发生的日志和请求抓不到**。
-- 正确用法：**先调一次装钩子 → 触发页面操作（点击/提交/跳转）→ 再调一次读取**。
-- `get_network` 默认只给 method/url/status/耗时；要看响应体传 `with_body:true`（默认前 1000 字符，可用 `max_body` 调大），要看请求/响应头传 `with_headers:true`（支持在读取时按需开启，无需重装钩子）。
+- **钩子已自动预装**：`navigate`/`new_tab` 加载完成后，以及已绑定 tab 的手动刷新/跳转后，扩展会自动装好 console/network 钩子——**直接触发操作再 `get_console`/`get_network` 读即可**，不必先空调一次。
+- 仅当页面未被自动预装（如首次操作的已有页面）时，首调会返回 `installed:true`、日志/请求为空——**此前发生的日志和请求抓不到**；此时要在触发操作**之前**分别调一次 `get_console` 和 `get_network` 把两种钩子都装上（只装 console 不装 network 会漏掉首次提交的请求），再操作、再读取。
+- `wait_for_network({url_pattern, status?, since_seq?})` 等某条请求完成，替代 sleep/轮询。**验收本次操作必须传 `since_seq`**：动作前先调一次 `get_network` 记下返回的 `seq`，动作后 `wait_for_network({url_pattern, status, since_seq: <seq>})` 只认该序号之后发起的请求——否则可能把上一次保存的旧请求误判成本次成功。不传 `since_seq` 时退化为近 1.5s 回看，仅适合排查。
+- `get_network` 默认只给 method/url/status/耗时；`with_body:true` 附带的是**响应体**（默认前 1000 字符，可用 `max_body` 调大），`with_headers:true` 附带请求/响应头（支持在读取时按需开启，无需重装钩子）；返回的 `seq` 是当前请求序号（供 `wait_for_network` 的 `since_seq` 用）。请求参数本身（如提交了什么 payload）看 console 日志、`evaluate` 读表单值或 `with_headers` 里的 content-type/头，不是 `body`。
 - `js_grep` 可直接在页面已加载的外部/内联 JS 源码里检索字符串或正则（返回行号+上下文），或配合 `download:true` 将命中的 bundle 下载到磁盘交本地脚本分析。
 - `clear:true` 读完清空，便于下一轮只看增量。
-- 局限：`navigate`/刷新会重建页面、钩子丢失，需重新装；跨页面持续追踪不适用。
+- 局限：`navigate`/刷新会重建页面，钩子由自动预装重新装上；安装前发生的请求/日志抓不到；不捕获 `sendBeacon`/WebSocket/EventSource；跨页面持续追踪不适用。
 
 ## 前端开发自测闭环（改完代码别直接交卷）
 
@@ -147,10 +150,10 @@ blt help click                   # 某工具的参数说明
 
 标准闭环：
 
-1. **先装钩子**：`get_console`（首调仅装钩子，见上节时序）；需看接口再 `get_network`。
+1. **确认钩子**：navigate/new_tab 后钩子已自动预装，可直接操作；若是早就开着的页面，在**任何操作之前**先各调一次 `get_console` 和 `get_network` 装两种钩子（并记下 `get_network` 返回的 `seq`）。
 2. **触发交互**：`outline` 拿 selector → `fill` / `click` / `press_key` 走一遍目标路径；异步的用 `wait_for` 等关键元素。
 3. **读报错**：再调 `get_console` —— 重点看 `Uncaught TypeError`、React Hydration mismatch、缺 `key` 警告、Vue 的 patch 报错。
-4. **验接口**（涉及提交/保存时）：`get_network({with_body:true})` 看请求体参数对不对、响应是否 4xx/5xx —— 可直接区分「前端传参错」还是「接口契约不一致」。
+4. **验接口**（涉及提交/保存时）：提交前记下 `seq`，提交后用 `wait_for_network({url_pattern, since_seq})` 等本次请求完成；再 `get_network({with_body:true})` 看状态码是否 4xx/5xx 与**响应体**内容（要核对提交的参数看 console 日志 / `evaluate` 读表单值，`body` 是响应体不是请求体）。
 5. **验渲染**：`get_element` 查校验文案/状态类名是否如期出现；样式/布局类改动用 `scrolling_screenshot` 截图**亲眼确认**（是否对齐、有无溢出撑破滚动条）。
 6. 有问题则回到第 2 步重跑，全绿后再向用户交付并说明已自测通过。
 

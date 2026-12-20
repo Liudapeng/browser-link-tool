@@ -35,7 +35,7 @@
 3. **`outline` + `fill` + `click` + `get_element`** — 带表单校验、级联下拉、异步 Loading 的组件,AI 交付前自己跑一遍:填非法邮箱 → 点提交 → 查校验文案是否出现。`outline` 返回可交互元素精简清单,比整页 HTML 省大量 context。
 4. **`scrolling_screenshot`** — 调 Tailwind / flex 居中 / 移动端溢出时,AI 截一屏用多模态**亲眼看**渲染结果,确认有没有对齐、是否撑破滚动条。
 
-> ⚠️ `get_console` / `get_network` 首次调用只装捕获钩子、返回 `installed:true`(**此前的日志抓不到**),需在触发操作后**再调一次**才拿到数据。
+> `navigate` / `new_tab` 加载完成后(以及已绑定 tab 的手动刷新后)捕获钩子会自动预装,直接触发操作再调 `get_console` / `get_network` 即可。仅当页面未被自动预装时,首次调用才只装钩子、返回 `installed:true`(**此前的日志抓不到**),需在触发操作后**再调一次**才拿到数据。
 
 **推荐姿势**:本地 `npm run dev`,Chrome 常驻一个 `localhost:xxxx` 标签页;下需求时加一句「改完代码后在当前标签页测一下交互,看控制台有没有报错,截图确认效果」。
 
